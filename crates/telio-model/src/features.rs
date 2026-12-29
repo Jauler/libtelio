@@ -278,6 +278,25 @@ pub struct FeatureDirect {
     /// Configurable features for UPNP endpoint provider
     #[default(Some(Default::default()))]
     pub upnp_features: Option<FeatureUpnp>,
+    /// Connect directly only to peers with enough traffic, and relay the others
+    /// [default disabled, every peer is connected directly when possible]
+    pub on_demand: Option<FeatureOnDemandDirect>,
+}
+
+/// When to use a direct connection. Speed is rx and tx of a peer together, averaged over 10s
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, SmartDefault)]
+#[serde(default)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct FeatureOnDemandDirect {
+    /// Connect directly from this speed [default 500]
+    #[default = 500]
+    pub upgrade_bytes_per_sec: u64,
+    /// A direct connection below this speed is idle. Not above upgrade_bytes_per_sec [default 100]
+    #[default = 100]
+    pub idle_bytes_per_sec: u64,
+    /// Go back to the relay after being idle for this long. At least 15s [default 60s]
+    #[default = 60]
+    pub idle_timeout_secs: u64,
 }
 
 fn deserialize_providers<'de, D>(de: D) -> Result<Option<EndpointProviders>, D::Error>
@@ -356,7 +375,8 @@ pub struct FeatureEndpointProvidersOptimization {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct FeatureDerp {
-    /// Tcp keepalive set on derp server's side [default 15s]
+    /// Idle time in seconds before a TCP keepalive is sent. Requested from the derp server for its
+    /// side and set on our side of the connection [default 15s for the server, 25s for us]
     pub tcp_keepalive: Option<u32>,
     /// Derp will send empty messages after this many seconds of not sending/receiving any data [default 60s]
     pub derp_keepalive: Option<u32>,
@@ -741,6 +761,11 @@ mod tests {
                 },
                 "upnp_features": {
                     "lease_duration_s": 60
+                },
+                "on_demand": {
+                    "upgrade_bytes_per_sec": 14,
+                    "idle_bytes_per_sec": 15,
+                    "idle_timeout_secs": 16
                 }
             },
             "is_test_env": true,
@@ -842,6 +867,11 @@ mod tests {
                         ),
                         upnp_features: Some(FeatureUpnp {
                             lease_duration_s: 60
+                        }),
+                        on_demand: Some(FeatureOnDemandDirect {
+                            upgrade_bytes_per_sec: 14,
+                            idle_bytes_per_sec: 15,
+                            idle_timeout_secs: 16,
                         }),
                     }),
                     is_test_env: Some(true),
@@ -956,6 +986,24 @@ mod tests {
                 r#"{"direct": {}}"#,
                 FeatureDirect::default(),
                 direct.unwrap()
+            );
+        }
+
+        #[test]
+        fn test_direct_on_demand_is_off_by_default() {
+            assert_json!(r#"{"direct": {}}"#, None, direct.unwrap().on_demand);
+        }
+
+        #[test]
+        fn test_empty_direct_on_demand() {
+            assert_json!(
+                r#"{"direct": {"on_demand": {}}}"#,
+                FeatureOnDemandDirect {
+                    upgrade_bytes_per_sec: 500,
+                    idle_bytes_per_sec: 100,
+                    idle_timeout_secs: 60,
+                },
+                direct.unwrap().on_demand.unwrap()
             );
         }
 

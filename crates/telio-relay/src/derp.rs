@@ -133,7 +133,10 @@ struct State {
 /// More info on PollKeepalive can be found in RFC-LLT-0070
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerpKeepaliveConfig {
+    /// TCP keepalive period requested from the server for its side of the connection
     tcp_keepalive: u32,
+    /// Idle time before the first TCP keepalive probe on our side of the connection
+    client_tcp_keepalive_idle: Duration,
     derp_keepalive: u32,
     poll_keepalive: bool,
 }
@@ -141,11 +144,13 @@ pub struct DerpKeepaliveConfig {
 impl From<&Option<FeatureDerp>> for DerpKeepaliveConfig {
     fn from(derp: &Option<FeatureDerp>) -> Self {
         let mut tcp_keepalive = proto::DERP_TCP_KEEPALIVE_INTERVAL;
+        let mut client_tcp_keepalive_idle = proto::TCP_KEEPALIVE_IDLE;
         let mut derp_keepalive = proto::DERP_KEEPALIVE_INTERVAL;
         let mut poll_keepalive = false;
         if let Some(derp) = derp {
             if let Some(tcp_ka) = derp.tcp_keepalive {
                 tcp_keepalive = tcp_ka;
+                client_tcp_keepalive_idle = Duration::from_secs(tcp_ka.into());
             }
             if let Some(derp_ka) = derp.derp_keepalive {
                 derp_keepalive = derp_ka;
@@ -155,6 +160,7 @@ impl From<&Option<FeatureDerp>> for DerpKeepaliveConfig {
 
         DerpKeepaliveConfig {
             tcp_keepalive,
+            client_tcp_keepalive_idle,
             derp_keepalive,
             poll_keepalive,
         }
@@ -163,6 +169,7 @@ impl From<&Option<FeatureDerp>> for DerpKeepaliveConfig {
 
 const DEFAULT_SERVER_KEEPALIVE_CONFIG: DerpKeepaliveConfig = DerpKeepaliveConfig {
     tcp_keepalive: proto::DERP_TCP_KEEPALIVE_INTERVAL,
+    client_tcp_keepalive_idle: proto::TCP_KEEPALIVE_IDLE,
     derp_keepalive: proto::DERP_KEEPALIVE_INTERVAL,
     poll_keepalive: false,
 };
@@ -843,6 +850,26 @@ mod tests {
                     .unwrap(),
             }
         }
+    }
+
+    #[test]
+    fn test_tcp_keepalive_defaults_differ_per_side() {
+        for derp in [None, Some(FeatureDerp::default())] {
+            let config = DerpKeepaliveConfig::from(&derp);
+            assert_eq!(config, DEFAULT_SERVER_KEEPALIVE_CONFIG);
+            assert_eq!(config.tcp_keepalive, 15);
+            assert_eq!(config.client_tcp_keepalive_idle, Duration::from_secs(25));
+        }
+    }
+
+    #[test]
+    fn test_configured_tcp_keepalive_applies_to_both_sides() {
+        let config = DerpKeepaliveConfig::from(&Some(FeatureDerp {
+            tcp_keepalive: Some(600),
+            ..Default::default()
+        }));
+        assert_eq!(config.tcp_keepalive, 600);
+        assert_eq!(config.client_tcp_keepalive_idle, Duration::from_secs(600));
     }
 
     #[test]

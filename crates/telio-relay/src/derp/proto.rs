@@ -46,7 +46,7 @@ pub const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default value for un-ack'ed packet timeout for TCP (mac: TCP_CONNECTIONTIMEOUT, linux-like: TCP_USER_TIMEOUT, windows: not supported)
 pub const TCP_USER_TIMEOUT: Duration = Duration::from_secs(125);
 
-/// Default value for keepalive idle
+/// Default value for keepalive idle, used when `FeatureDerp::tcp_keepalive` is not set
 pub const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(25);
 
 /// Default value for keepalive probe count

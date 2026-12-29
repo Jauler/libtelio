@@ -7,6 +7,7 @@ use crate::{
     },
     endpoint_state::{EndpointState, EndpointStateMachine, Event},
     last_rx_time_provider::{TimeSinceLastRxProvider, is_peer_alive},
+    on_demand::UpgradeGate,
     ping_pong_handler::PingPongHandler,
 };
 use async_trait::async_trait;
@@ -128,6 +129,9 @@ pub struct State<E: Backoff> {
     /// Last wireguard handshake time provider
     last_rx_time_provider: Option<Arc<dyn TimeSinceLastRxProvider>>,
 
+    /// Limits new connectivity checks to the peers for which a direct connection is wanted
+    upgrade_gate: Option<Arc<dyn UpgradeGate>>,
+
     /// All of the per-session needed information for connectivity checks
     ///
     /// Connectivity checks are performed for each pair of (local_endpoint, peer) separately, each
@@ -169,6 +173,7 @@ impl<E: Backoff> CrossPingCheck<E> {
         io: Io,
         endpoint_providers: Vec<Arc<dyn EndpointProvider>>,
         last_rx_time_provider: Option<Arc<dyn TimeSinceLastRxProvider>>,
+        upgrade_gate: Option<Arc<dyn UpgradeGate>>,
         poll_period: Duration,
         ping_pong_handler: Arc<Mutex<PingPongHandler>>,
         exponential_backoff_helper_provider: ExponentialBackoffProvider<E>,
@@ -179,6 +184,7 @@ impl<E: Backoff> CrossPingCheck<E> {
                 io,
                 endpoint_providers,
                 last_rx_time_provider,
+                upgrade_gate,
                 endpoint_connectivity_check_state: Default::default(),
                 node_cache: Default::default(),
                 local_endpoint_cache: Default::default(),
@@ -196,6 +202,7 @@ impl CrossPingCheck {
         io: Io,
         endpoint_providers: Vec<Arc<dyn EndpointProvider>>,
         last_rx_time_provider: Option<Arc<dyn TimeSinceLastRxProvider>>,
+        upgrade_gate: Option<Arc<dyn UpgradeGate>>,
         poll_period: Duration,
         ping_pong_handler: Arc<Mutex<PingPongHandler>>,
         exponential_backoff_bounds: ExponentialBackoffBounds,
@@ -206,6 +213,7 @@ impl CrossPingCheck {
             io,
             endpoint_providers,
             last_rx_time_provider,
+            upgrade_gate,
             poll_period,
             ping_pong_handler,
             Box::new(move || {
@@ -565,6 +573,12 @@ impl<E: Backoff> State<E> {
     async fn handle_tick_event(&mut self) -> Result<(), Error> {
         // Tick over all currently ongoing sessions
         for (session, state) in self.endpoint_connectivity_check_state.iter_mut() {
+            if let (EndpointState::Disconnected(_), Some(gate)) =
+                (state.state.get(), &self.upgrade_gate)
+                && !gate.is_upgrade_wanted(&state.public_key).await
+            {
+                continue;
+            }
             state
                 .handle_tick_event(*session, self.io.intercoms.tx.clone())
                 .await?;
@@ -1052,6 +1066,7 @@ mod tests {
     use telio_proto::{PingerMsg, WGPort};
 
     use crate::last_rx_time_provider::{self, MockTimeSinceLastRxProvider};
+    use crate::on_demand::MockUpgradeGate;
     use telio_task::io::Chan;
     use telio_utils::exponential_backoff::MockBackoff;
 
@@ -1071,6 +1086,12 @@ mod tests {
     const SESSION_ID: u64 = 0;
 
     fn prepare_checker_test() -> Result<(CrossPingCheck, TestChannels), Error> {
+        prepare_checker_test_with_gate(None)
+    }
+
+    fn prepare_checker_test_with_gate(
+        upgrade_gate: Option<Arc<dyn UpgradeGate>>,
+    ) -> Result<(CrossPingCheck, TestChannels), Error> {
         let mut endpoint_provider_mock = MockEndpointProvider::new();
         endpoint_provider_mock
             .expect_send_ping()
@@ -1095,6 +1116,7 @@ mod tests {
             },
             vec![Arc::new(endpoint_provider_mock)],
             Some(Arc::new(MockTimeSinceLastRxProvider::new())),
+            upgrade_gate,
             Duration::from_secs(2),
             Arc::new(Mutex::new(PingPongHandler::new(SecretKey::r#gen()))),
             ExponentialBackoffBounds::default(),
@@ -1178,6 +1200,48 @@ mod tests {
 
     async fn wait_for_tick() {
         tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connectivity_check_waits_for_the_upgrade_gate() {
+        let is_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut gate = MockUpgradeGate::new();
+        let wanted = is_wanted.clone();
+        gate.expect_is_upgrade_wanted()
+            .returning(move |_| wanted.load(std::sync::atomic::Ordering::Relaxed));
+        let (checker, mut channels) = prepare_checker_test_with_gate(Some(Arc::new(gate))).unwrap();
+
+        let mut peer = Peer::default();
+        peer.base.public_key = SecretKey::r#gen().public();
+        let public_key = peer.base.public_key;
+        checker
+            .configure(Some(Config {
+                this: PeerBase::default(),
+                peers: Some(vec![peer]),
+                derp_servers: None,
+                dns: None,
+            }))
+            .await
+            .unwrap();
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
+        channels
+            .endpoint_change_subscriber
+            .send((
+                EndpointProviderType::LocalInterfaces,
+                vec![EndpointCandidate {
+                    wg: endpoint,
+                    udp: endpoint,
+                }],
+            ))
+            .await
+            .unwrap();
+
+        let msg = time::timeout(Duration::from_secs(60), channels.intercoms.rx.recv()).await;
+        assert!(msg.is_err(), "Unexpected message: {msg:?}");
+
+        is_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let msg = time::timeout(Duration::from_secs(5), channels.intercoms.rx.recv()).await;
+        assert_eq!(msg.unwrap().unwrap().0, public_key);
     }
 
     #[tokio::test]

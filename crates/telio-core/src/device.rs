@@ -38,6 +38,7 @@ use telio_traversal::{
         EndpointProvider,
     },
     last_rx_time_provider::{TimeSinceLastRxProvider, WireGuardTimeSinceLastRxProvider},
+    on_demand::{OnDemandDirect, UpgradeGate, WireGuardUpgradeGate},
     ping_pong_handler::PingPongHandler,
     SessionKeeper, SessionKeeperTrait, UpgradeRequestChangeEvent, UpgradeSync,
     WireGuardEndpointCandidateChangeEvent,
@@ -422,6 +423,12 @@ impl Entities {
             .and_then(|m| m.direct.as_ref().map(|d| &d.upgrade_sync))
     }
 
+    pub fn on_demand(&self) -> Option<&Arc<OnDemandDirect>> {
+        self.meshnet
+            .left()
+            .and_then(|m| m.direct.as_ref().and_then(|d| d.on_demand.as_ref()))
+    }
+
     pub fn starcast_vpeer(&self) -> Option<&Arc<StarcastPeer>> {
         self.meshnet
             .left()
@@ -448,6 +455,9 @@ pub struct DirectEntities {
 
     // Meshnet WG Connection upgrade synchronization
     upgrade_sync: Arc<UpgradeSync>,
+
+    // Decides which peers are worth a direct connection
+    on_demand: Option<Arc<OnDemandDirect>>,
 }
 
 pub struct EventListeners {
@@ -1662,6 +1672,16 @@ impl Runtime {
                 } else {
                     None
                 };
+            let on_demand = direct
+                .on_demand
+                .as_ref()
+                .map(|config| Arc::new(OnDemandDirect::new(config)));
+            let upgrade_gate = on_demand.clone().map(|on_demand| {
+                Arc::new(WireGuardUpgradeGate {
+                    wg: self.entities.wireguard_interface.clone(),
+                    on_demand,
+                }) as Arc<dyn UpgradeGate>
+            });
             // Create Cross Ping Check
             let cross_ping_check = Arc::new(CrossPingCheck::start(
                 CpcIo {
@@ -1675,6 +1695,7 @@ impl Runtime {
                 },
                 endpoint_providers.clone(),
                 last_rx_time_provider.clone(),
+                upgrade_gate,
                 Duration::from_secs(2),
                 ping_pong_tracker,
                 Default::default(),
@@ -1699,6 +1720,7 @@ impl Runtime {
                 endpoint_providers,
                 cross_ping_check,
                 upgrade_sync,
+                on_demand,
             })
         } else {
             None

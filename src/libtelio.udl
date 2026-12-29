@@ -981,6 +981,19 @@ dictionary FeatureDirect {
     FeatureEndpointProvidersOptimization? endpoint_providers_optimization;
     /// Configurable features for UPNP endpoint provider
     FeatureUpnp? upnp_features;
+    /// Connect directly only to peers with enough traffic, and relay the others
+    /// [default disabled, every peer is connected directly when possible]
+    FeatureOnDemandDirect? on_demand;
+};
+
+/// When to use a direct connection. Speed is rx and tx of a peer together, averaged over 10s
+dictionary FeatureOnDemandDirect {
+    /// Connect directly from this speed [default 500]
+    u64 upgrade_bytes_per_sec;
+    /// A direct connection below this speed is idle. Not above upgrade_bytes_per_sec [default 100]
+    u64 idle_bytes_per_sec;
+    /// Go back to the relay after being idle for this long. At least 15s [default 60s]
+    u64 idle_timeout_secs;
 };
 
 /// Avoid sending periodic messages to peers with no traffic reported by wireguard
@@ -999,7 +1012,8 @@ dictionary FeatureEndpointProvidersOptimization {
 
 /// Configure derp behaviour
 dictionary FeatureDerp {
-    /// Tcp keepalive set on derp server's side [default 15s]
+    /// Idle time in seconds before a TCP keepalive is sent. Requested from the derp server for its
+    /// side and set on our side of the connection [default 15s for the server, 25s for us]
     u32? tcp_keepalive;
     /// Derp will send empty messages after this many seconds of not sending/receiving any data [default 60s]
     u32? derp_keepalive;

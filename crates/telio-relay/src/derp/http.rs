@@ -2,7 +2,7 @@
 
 use super::proto::{
     exchange_keys, read_server_info, start_read, start_write, Error, PairAddr, TCP_KEEPALIVE_COUNT,
-    TCP_KEEPALIVE_IDLE, TCP_KEEPALIVE_INTERVAL, TCP_USER_TIMEOUT,
+    TCP_KEEPALIVE_INTERVAL, TCP_USER_TIMEOUT,
 };
 use futures::FutureExt;
 use httparse::Status;
@@ -130,8 +130,11 @@ async fn try_connect(
     };
     let hostport = format!("{hostname}:{port}");
 
-    let use_tcp_keepalives = matches!(derp_version, DerpVersion::V1);
-    let socket = socket_pool.new_external_tcp_v4(Some(build_tcp_parameters(use_tcp_keepalives)))?;
+    let tcp_keepalive_idle = match derp_version {
+        DerpVersion::V1 => Some(derp_config.server_keepalives.client_tcp_keepalive_idle),
+        DerpVersion::V2 => None,
+    };
+    let socket = socket_pool.new_external_tcp_v4(Some(build_tcp_parameters(tcp_keepalive_idle)))?;
     let stream = timeout(derp_config.timeout, socket.connect(ip)).await??;
     let addr = PairAddr {
         local: stream.local_addr()?,
@@ -298,7 +301,8 @@ async fn connect_http<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .to_vec())
 }
 
-fn build_tcp_parameters(use_tcp_keepalives: bool) -> TcpParams {
+/// TCP keepalives are disabled when `keepalive_idle` is `None`
+fn build_tcp_parameters(keepalive_idle: Option<Duration>) -> TcpParams {
     let mut params = TcpParams {
         nodelay_enable: Some(true),
         user_timeout: Some(TCP_USER_TIMEOUT),
@@ -308,10 +312,12 @@ fn build_tcp_parameters(use_tcp_keepalives: bool) -> TcpParams {
         },
         ..Default::default()
     };
-    if use_tcp_keepalives {
+    if keepalive_idle.is_some() {
         params.keepalive_enable = Some(true);
         params.keepalive_cnt = Some(TCP_KEEPALIVE_COUNT);
-        params.keepalive_idle = Some(TCP_KEEPALIVE_IDLE);
+        params.keepalive_idle = keepalive_idle;
+        // Only used after an unanswered probe, so it costs nothing on a healthy
+        // connection and doesn't need to follow the idle time
         params.keepalive_intvl = Some(TCP_KEEPALIVE_INTERVAL);
     }
 
@@ -400,6 +406,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_tcp_parameters_follow_keepalive_idle() {
+        let idle = Duration::from_secs(600);
+        let params = build_tcp_parameters(Some(idle));
+        assert_eq!(params.keepalive_enable, Some(true));
+        assert_eq!(params.keepalive_idle, Some(idle));
+        assert_eq!(params.keepalive_intvl, Some(TCP_KEEPALIVE_INTERVAL));
+
+        let params = build_tcp_parameters(None);
+        assert_eq!(params.keepalive_enable, None);
+        assert_eq!(params.keepalive_idle, None);
+    }
+
     #[tokio::test]
     async fn test_v1_derp_connection() {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
@@ -424,6 +443,7 @@ mod tests {
 
         let derp_config = DerpKeepaliveConfig {
             tcp_keepalive: 1,
+            client_tcp_keepalive_idle: Duration::from_secs(1),
             derp_keepalive: 2,
             poll_keepalive: true,
         };
@@ -467,6 +487,7 @@ mod tests {
 
         let derp_config = DerpKeepaliveConfig {
             tcp_keepalive: 1,
+            client_tcp_keepalive_idle: Duration::from_secs(1),
             derp_keepalive: 2,
             poll_keepalive: true,
         };

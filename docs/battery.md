@@ -63,6 +63,9 @@ Long interval will cause downgrades to be delayed, consider using `link_detectio
 }
 ```
 
+`tcp_keepalive` applies to both sides of the connection. The server may ignore the
+requested value.
+
 ### Android
 
 [Battery Historian](https://developer.android.com/topic/performance/power/setup-battery-historian)
