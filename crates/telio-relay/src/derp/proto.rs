@@ -336,7 +336,9 @@ async fn write_client_key<W: AsyncWrite + Unpin>(
         SalsaBox::generate_nonce(&mut rng)
     };
 
-    let plain_text = b"{\"version\": 2, \"meshKey\": \"\"}";
+    // Mesh key is meant for other DERP servers only. It has to be omitted instead of being sent
+    // empty, as newer versions of Tailscale's derper reject keys of invalid length.
+    let plain_text = b"{\"version\": 2}";
     let b = SalsaBox::new(&server_key.into(), &secret_key.into());
 
     let ciphertext = b
@@ -422,7 +424,7 @@ mod tests {
     use rstest::*;
     use telio_utils::test::StepRng;
 
-    const KEY_MSG_SIZE: usize = 106;
+    const KEY_MSG_SIZE: usize = 91;
 
     #[rstest]
     #[tokio::test]
@@ -550,16 +552,15 @@ mod tests {
                 /* ------------------------------- Frame type --------------------------------- */
                 2,
                 /* ------------------------------- Data length -------------------------------- */
-                0, 0, 0, 101,
+                0, 0, 0, 86,
                 /* ------------------------------- Public key --------------------------------- */
                 4, 169, 120, 250, 232, 82, 131, 158, 86, 32, 3, 111, 149, 79, 52, 15, 6, 157, 139,
                 255, 65, 61, 101, 192, 64, 124, 0, 35, 93, 255, 231, 115,
                 /* --------------------------------- Nonce ------------------------------------ */
                 8, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0,
                 /* ---------------------------- Encrypted message ----------------------------- */
-                176, 13, 4, 61, 136, 12, 40, 67, 175, 101, 227, 169, 151, 231, 117, 12, 128, 53, 45,
-                208, 162, 172, 197, 155, 2, 55, 209, 109, 200, 166, 231, 35, 91, 43, 183, 223, 4,
-                133, 5, 254, 1, 180, 227, 41, 147
+                112, 37, 0, 76, 245, 235, 209, 205, 227, 131, 89, 157, 184, 65, 178, 10, 128, 53,
+                45, 208, 162, 172, 197, 155, 2, 55, 209, 109, 200, 247
             ]
         );
     }
