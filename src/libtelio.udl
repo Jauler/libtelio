@@ -1176,6 +1176,10 @@ dictionary Peer {
     boolean allow_multicast;
     /// Flag to control whether the peer allows multicast messages from us
     boolean peer_allows_multicast;
+    /// Subnets behind the peer, which should be reached through it, in addition to
+    /// its own meshnet addresses. Any number of peers can have subnets routed at the
+    /// same time, independently of the exit node.
+    sequence<IpNet> routed_subnets = [];
 };
 
 /// Representation of a server, which might be used

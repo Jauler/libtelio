@@ -1,5 +1,6 @@
 //! Description of a network configuration map
 
+use ipnet::IpNet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, Error, Value};
@@ -57,6 +58,11 @@ pub struct Peer {
     #[serde(default)]
     /// Flag to control whether the peer allows multicast messages from us
     pub peer_allows_multicast: bool,
+    #[serde(default)]
+    /// Subnets behind the peer, which should be reached through it, in addition to
+    /// its own meshnet addresses. Any number of peers can have subnets routed at the
+    /// same time, independently of the exit node.
+    pub routed_subnets: Vec<IpNet>,
 }
 
 /// Representation of DNS configuration
@@ -358,7 +364,8 @@ mod tests {
                   "peer_allows_traffic_routing": false,
                   "allow_peer_traffic_routing": true,
                   "allow_multicast": true,
-                  "peer_allows_multicast": true
+                  "peer_allows_multicast": true,
+                  "routed_subnets": ["192.168.71.0/24"]
                 },
                 {},
                 {
@@ -470,6 +477,7 @@ mod tests {
                     allow_peer_send_files: true,
                     allow_multicast: true,
                     peer_allows_multicast: true,
+                    routed_subnets: vec!["192.168.71.0/24".parse().unwrap()],
                 },
                 Peer {
                     base: PeerBase {
@@ -488,6 +496,7 @@ mod tests {
                     allow_peer_send_files: false,
                     allow_multicast: true,
                     peer_allows_multicast: false,
+                    routed_subnets: vec![],
                 },
             ]),
             derp_servers: Some(vec![Server {

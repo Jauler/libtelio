@@ -727,8 +727,16 @@ async fn build_requested_peers_list<
 
         if let Some(meshnet_peer) = requested_peers.get_mut(&exit_node.public_key) {
             // Exit node is meshnet peer, so just promote already existing node to be exit node
-            // with allowed ips change
-            meshnet_peer.peer.allowed_ips = allowed_ips;
+            // with allowed ips change. Networks not covered by the new ones (meshnet addresses and
+            // routed subnets) are kept, otherwise they would become unreachable.
+            let kept: Vec<IpNet> = meshnet_peer
+                .peer
+                .allowed_ips
+                .iter()
+                .filter(|old| !allowed_ips.iter().any(|new| new.contains(*old)))
+                .copied()
+                .collect();
+            meshnet_peer.peer.allowed_ips = allowed_ips.into_iter().chain(kept).collect();
             exit_node_exists = true;
         } else {
             // Exit node is a fresh node, therefore - insert create new peer
@@ -875,6 +883,7 @@ async fn build_requested_meshnet_peers_list<
     };
 
     let mut deduplicated_peer_ips = deduplicate_peer_ips(requested_peers);
+    let mut routed_subnets = deduplicate_routed_subnets(requested_peers, features.ipv6);
 
     // map config peers into wg interface peers. Taking endpoint addresses from proxy state
     let mut requested_peers: BTreeMap<PublicKey, RequestedPeer> = requested_peers
@@ -894,7 +903,7 @@ async fn build_requested_meshnet_peers_list<
             };
 
             // Retrieve node's meshnet IP from config, and convert it into `/32` network type for v4, and `/128` for v6
-            let allowed_ips = deduplicated_peer_ips
+            let mut allowed_ips = deduplicated_peer_ips
                 .remove(&public_key)
                 .map_or(vec![], |ips| {
                     ips.iter()
@@ -905,6 +914,8 @@ async fn build_requested_meshnet_peers_list<
                         })
                         .collect()
                 });
+            // Followed by the subnets reachable through that node
+            allowed_ips.extend(routed_subnets.remove(&public_key).unwrap_or_default());
             telio_log_debug!(
                 "Allowed IPs for peer with public key {:?}: {:?}",
                 &public_key,
@@ -1070,6 +1081,46 @@ fn deduplicate_peer_ips(peers: &[telio_model::config::Peer]) -> HashMap<PublicKe
     peer_ips
 }
 
+/// WireGuard can route a given network to a single peer only, so in case of a collision the subnet
+/// is assigned to the first peer, and meshnet addresses always win against routed subnets.
+/// Overlapping, but not equal, subnets are fine, as the most specific one is used.
+fn deduplicate_routed_subnets(
+    peers: &[telio_model::config::Peer],
+    ipv6: bool,
+) -> HashMap<PublicKey, Vec<IpNet>> {
+    let mut occupied: HashSet<IpNet> = peers
+        .iter()
+        .flat_map(|p| p.ip_addresses.iter().flatten())
+        .map(|ip| IpNet::from(*ip))
+        .collect();
+
+    peers
+        .iter()
+        .map(|peer| {
+            let subnets = peer
+                .routed_subnets
+                .iter()
+                // WireGuard drops the host bits, without doing the same the requested and actual
+                // peers would never be equal
+                .map(IpNet::trunc)
+                .filter(|subnet| ipv6 || subnet.addr().is_ipv4())
+                .filter(|subnet| {
+                    let is_free = occupied.insert(*subnet);
+                    if !is_free {
+                        telio_log_warn!(
+                            "Routed subnet {:?} of peer {:?} is already in use, ignoring",
+                            subnet,
+                            peer.public_key
+                        );
+                    }
+                    is_free
+                })
+                .collect();
+            (peer.public_key, subnets)
+        })
+        .collect()
+}
+
 // Select endpoint for peer
 #[allow(clippy::too_many_arguments)]
 async fn select_endpoint_for_peer(
@@ -1186,7 +1237,8 @@ fn compare_peers(a: &telio_wg::uapi::Peer, b: &telio_wg::uapi::Peer) -> bool {
     a.public_key == b.public_key
         && a.endpoint == b.endpoint
         && a.persistent_keepalive_interval == b.persistent_keepalive_interval
-        && a.allowed_ips == b.allowed_ips
+        // Adapters are free to report allowed ips in a different order than they were set
+        && a.allowed_ips.iter().collect::<HashSet<_>>() == b.allowed_ips.iter().collect()
         && a.preshared_key == b.preshared_key
         && a.supported_ciphers == b.supported_ciphers
 }
@@ -2389,6 +2441,150 @@ mod tests {
         )]);
 
         f.consolidate_peers().await;
+    }
+
+    fn net(s: &str) -> IpNet {
+        s.parse().unwrap()
+    }
+
+    fn peer_with_subnets(ip: &str, subnets: &[&str]) -> telio_model::config::Peer {
+        telio_model::config::Peer {
+            base: PeerBase {
+                public_key: SecretKey::gen().public(),
+                ip_addresses: Some(vec![ip.parse().unwrap()]),
+                ..Default::default()
+            },
+            routed_subnets: subnets.iter().map(|s| net(s)).collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn requested_allowed_ips(
+        peers: &[telio_model::config::Peer],
+        exit_node: Option<ExitNode>,
+    ) -> BTreeMap<PublicKey, Vec<IpNet>> {
+        let mut f = Fixture::new();
+        f.requested_state.meshnet_config = Some(Config {
+            peers: Some(peers.to_vec()),
+            ..Default::default()
+        });
+        f.requested_state.exit_node = exit_node.map(|node| RequestedExitNode {
+            node,
+            postquantum: false,
+            pq_upgrader_ip: None,
+        });
+        f.when_current_peers(vec![]);
+        f.when_time_since_last_rx(vec![]);
+        f.post_quantum.expect_keys().returning(|| None);
+        f.post_quantum.expect_is_rotating_keys().returning(|| false);
+
+        let requested = build_requested_peers_list(
+            &f.requested_state,
+            &f.wireguard_interface,
+            None::<&Arc<MockCrossPingCheckTrait>>,
+            None::<&Arc<MockUpgradeSyncTrait>>,
+            &f.dns,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            &f.post_quantum,
+            &f.features,
+            None::<&Arc<MockEndpointProvider>>,
+        )
+        .await
+        .unwrap();
+        check_allowed_ips_correctness(&requested).unwrap();
+        requested
+            .into_iter()
+            .map(|(key, peer)| (key, peer.peer.allowed_ips))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn subnets_are_routed_through_multiple_peers_at_once() {
+        let a = peer_with_subnets("100.64.1.2", &["192.168.71.0/24", "10.1.0.0/16"]);
+        // Host bits are dropped, as WireGuard would do
+        let b = peer_with_subnets("100.64.1.3", &["192.168.72.1/24"]);
+
+        let ips = requested_allowed_ips(&[a.clone(), b.clone()], None).await;
+
+        assert_eq!(
+            ips[&a.public_key],
+            [
+                net("100.64.1.2/32"),
+                net("192.168.71.0/24"),
+                net("10.1.0.0/16")
+            ]
+        );
+        assert_eq!(
+            ips[&b.public_key],
+            [net("100.64.1.3/32"), net("192.168.72.0/24")]
+        );
+    }
+
+    #[test]
+    fn order_of_allowed_ips_does_not_matter_when_comparing_peers() {
+        let peer = |ips: &[&str]| Peer {
+            allowed_ips: ips.iter().map(|s| net(s)).collect(),
+            ..Default::default()
+        };
+        let a = peer(&["100.64.1.2/32", "10.50.0.0/16"]);
+
+        assert!(compare_peers(&a, &peer(&["10.50.0.0/16", "100.64.1.2/32"])));
+        assert!(!compare_peers(&a, &peer(&["10.50.0.0/16"])));
+        assert!(!compare_peers(
+            &a,
+            &peer(&["10.51.0.0/16", "100.64.1.2/32"])
+        ));
+    }
+
+    #[tokio::test]
+    async fn colliding_routed_subnets_are_ignored() {
+        // First peer wins, and routing someone else's meshnet address is not possible
+        let a = peer_with_subnets("100.64.1.2", &["192.168.71.0/24", "100.64.1.3/32"]);
+        let b = peer_with_subnets("100.64.1.3", &["192.168.71.0/24", "192.168.71.128/25"]);
+
+        let ips = requested_allowed_ips(&[a.clone(), b.clone()], None).await;
+
+        assert_eq!(
+            ips[&a.public_key],
+            [net("100.64.1.2/32"), net("192.168.71.0/24")]
+        );
+        assert_eq!(
+            ips[&b.public_key],
+            [net("100.64.1.3/32"), net("192.168.71.128/25")]
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_node_keeps_routes_it_does_not_cover() {
+        let a = peer_with_subnets("100.64.1.2", &["192.168.71.0/24"]);
+        let b = peer_with_subnets("100.64.1.3", &["192.168.72.0/24"]);
+        let exit = |allowed_ips| {
+            Some(ExitNode {
+                public_key: a.public_key,
+                allowed_ips,
+                ..Default::default()
+            })
+        };
+        let peers = [a.clone(), b.clone()];
+
+        let split = requested_allowed_ips(&peers, exit(Some(vec![net("10.0.0.0/8")]))).await;
+        assert_eq!(
+            split[&a.public_key],
+            [
+                net("10.0.0.0/8"),
+                net("100.64.1.2/32"),
+                net("192.168.71.0/24")
+            ]
+        );
+
+        let full = requested_allowed_ips(&peers, exit(Some(vec![net("0.0.0.0/0")]))).await;
+        assert_eq!(full[&a.public_key], [net("0.0.0.0/0")]);
+        assert_eq!(
+            full[&b.public_key],
+            [net("100.64.1.3/32"), net("192.168.72.0/24")]
+        );
     }
 
     #[tokio::test]
