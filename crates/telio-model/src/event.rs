@@ -263,6 +263,7 @@ mod tests {
             relay_port: 8765,
             stun_port: 3479,
             stun_plaintext_port: 3478,
+            stun_ping_port: 0,
             public_key: "SPB77H13eXlOdWc+PGrX6oAQfCvz2me1fvAB0lrxN0Y="
                 .parse()
                 .unwrap(),
@@ -284,6 +285,7 @@ mod tests {
             r#""relay_port":8765,"#,
             r#""stun_port":3479,"#,
             r#""stun_plaintext_port":3478,"#,
+            r#""stun_ping_port":0,"#,
             r#""public_key":"SPB77H13eXlOdWc+PGrX6oAQfCvz2me1fvAB0lrxN0Y=","#,
             r#""weight":1,"#,
             r#""use_plain_text":true,"#,

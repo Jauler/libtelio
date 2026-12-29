@@ -18,9 +18,11 @@ if-addrs.workspace = true
 ipnet.workspace = true
 itertools.workspace = true
 lazy_static.workspace = true
+neptun.workspace = true
 tracing.workspace = true
 mockall = { workspace = true, optional = true }
 parking_lot.workspace = true
+pnet_packet.workspace = true
 rand.workspace = true
 surge-ping.workspace = true
 thiserror.workspace = true

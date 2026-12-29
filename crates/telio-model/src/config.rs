@@ -105,6 +105,11 @@ pub struct Server {
     /// Port on which server listens for unencrypted stun requests
     #[serde(default)]
     pub stun_plaintext_port: u16,
+    /// Second WireGuard port of the server, for stun requests from the socket that pings
+    /// peers. When set, nothing is sent unencrypted: requests to both WireGuard ports go to
+    /// `stun_plaintext_port` inside the tunnel. 0 disables it
+    #[serde(default)]
+    pub stun_ping_port: u16,
     /// Server public key
     pub public_key: PublicKey,
     /// Determines in which order the client tries to connect to the derp servers
@@ -140,6 +145,7 @@ impl PartialEq for Server {
             && self.relay_port == other.relay_port
             && self.stun_port == other.stun_port
             && self.stun_plaintext_port == other.stun_plaintext_port
+            && self.stun_ping_port == other.stun_ping_port
             && self.public_key == other.public_key
             && self.use_plain_text == other.use_plain_text
         // Do not compare weights, priority for connection persistence
@@ -507,6 +513,7 @@ mod tests {
                 relay_port: 8765,
                 stun_port: 3479,
                 stun_plaintext_port: 3480,
+                stun_ping_port: 0,
                 public_key: "ilHv1Nl6nszdnELcn2uFYs1yVDsSkzhvY2/sSEh3Zlg="
                     .parse()
                     .unwrap(),

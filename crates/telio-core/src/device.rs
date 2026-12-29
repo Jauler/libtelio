@@ -2172,9 +2172,21 @@ impl Runtime {
                             .unwrap_or(false)
                     };
 
+                    let node_ip =
+                        config
+                            .this
+                            .ip_addresses
+                            .iter()
+                            .flatten()
+                            .find_map(|ip| match ip {
+                                IpAddr::V4(ip) => Some(*ip),
+                                IpAddr::V6(_) => None,
+                            });
+
                     stun_ep
                         .configure(
                             config.derp_servers.clone().unwrap_or_default(),
+                            node_ip,
                             use_ipv6,
                             self.get_socket_pool().await?,
                         )

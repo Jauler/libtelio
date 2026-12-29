@@ -70,6 +70,8 @@ pub enum Error {
     BadStunPeer,
     #[error("Stun endpoint provider not configured")]
     StunNotConfigured,
+    #[error("WireGuard tunnel for STUN failed: {0}")]
+    StunTunnelError(String),
     #[error("Encryption failed: {0}")]
     EncryptionFailed(#[from] encryption::Error),
     #[error("Cannot find endpoint in local cache")]

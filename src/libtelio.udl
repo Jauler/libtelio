@@ -1213,6 +1213,10 @@ dictionary Server {
     u16 stun_port;
     /// Port on which server listens for unencrypted stun requests
     u16 stun_plaintext_port;
+    /// Second WireGuard port of the server, for stun requests from the socket that pings
+    /// peers. When set, nothing is sent unencrypted: requests to both WireGuard ports go to
+    /// `stun_plaintext_port` inside the tunnel. 0 disables it
+    u16 stun_ping_port = 0;
     /// Server public key
     PublicKey public_key;
     /// Determines in which order the client tries to connect to the derp servers

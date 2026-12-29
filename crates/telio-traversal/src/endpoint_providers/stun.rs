@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use std::ops::Deref;
@@ -23,6 +23,9 @@ use tokio::{net::UdpSocket, pin, sync::Mutex};
 use crate::{endpoint_providers::EndpointProviderType, ping_pong_handler::PingPongHandler};
 
 use super::{EndpointCandidate, EndpointCandidatesChangeEvent, EndpointProvider, Error, PongEvent};
+
+mod tunnel;
+use tunnel::StunTunnel;
 
 pub type StunServer = telio_model::config::Server;
 
@@ -95,6 +98,7 @@ impl<Wg: WireGuard, E: Backoff> StunEndpointProvider<Wg, E> {
         Self {
             task: Task::start(State {
                 servers: vec![],
+                node_ip: None,
                 current_server_index: 0,
                 current_proto: IpProto::IPv6,
                 wg,
@@ -116,16 +120,24 @@ impl<Wg: WireGuard, E: Backoff> StunEndpointProvider<Wg, E> {
     pub async fn configure(
         &self,
         servers: Vec<Server>,
+        node_ip: Option<Ipv4Addr>,
         use_ipv6: bool,
         socket_pool: Arc<SocketPool>,
     ) {
-        self.configure_with_ext_socket_addr(servers, use_ipv6, socket_pool, Ipv4Addr::UNSPECIFIED)
-            .await
+        self.configure_with_ext_socket_addr(
+            servers,
+            node_ip,
+            use_ipv6,
+            socket_pool,
+            Ipv4Addr::UNSPECIFIED,
+        )
+        .await
     }
 
     async fn configure_with_ext_socket_addr(
         &self,
         mut servers: Vec<Server>,
+        node_ip: Option<Ipv4Addr>,
         use_ipv6: bool,
         socket_pool: Arc<SocketPool>,
         ext_socket_addr: Ipv4Addr,
@@ -208,6 +220,8 @@ impl<Wg: WireGuard, E: Backoff> StunEndpointProvider<Wg, E> {
             } else {
                 IpProto::IPv4
             };
+
+            s.node_ip = node_ip;
 
             // Update server list
             servers.sort_by_key(|s| (s.weight, s.public_key));
@@ -428,6 +442,8 @@ pub struct StunSockets {
 struct State<Wg: WireGuard, E: Backoff> {
     servers: Vec<Server>,
     sockets: Option<StunSockets>,
+    /// Our address in the mesh
+    node_ip: Option<Ipv4Addr>,
 
     current_server_index: usize,
     current_proto: IpProto,
@@ -453,9 +469,11 @@ impl<Wg: WireGuard, E: Backoff> State<Wg, E> {
         if let Some(sockets) = self.sockets.as_ref() {
             if self.stun_session.is_none() {
                 let (wg, udp) = self.get_stun_endpoints().await?;
+                let tunnel = self.get_stun_tunnel().await?;
                 let int_socket = self.get_socket().ok_or(Error::StunNotConfigured)?;
-                self.stun_session =
-                    Some(StunSession::start(int_socket, wg, &sockets.ext_socket, udp).await?);
+                self.stun_session = Some(
+                    StunSession::start(int_socket, wg, &sockets.ext_socket, udp, tunnel).await?,
+                );
                 self.current_timeout = PinnedSleep::new(STUN_TIMEOUT, ());
             }
 
@@ -564,8 +582,16 @@ impl<Wg: WireGuard, E: Backoff> State<Wg, E> {
 
                 let udp_ip = stun_peer.endpoint.ok_or(Error::BadStunPeer)?.ip();
 
+                // WireGuard in the kernel occupies its port on every address of the server,
+                // so inside the tunnel STUN can't be on the same one
+                let wg_stun_port = if server.stun_ping_port != 0 {
+                    server.stun_plaintext_port
+                } else {
+                    server.stun_port
+                };
+
                 Ok((
-                    (wg_ip, server.stun_port).into(),
+                    (wg_ip, wg_stun_port).into(),
                     (udp_ip, server.stun_plaintext_port).into(),
                 ))
             } else {
@@ -577,7 +603,56 @@ impl<Wg: WireGuard, E: Backoff> State<Wg, E> {
     }
 
     /// NOTE: This method is not cancel safe
+    /// Get a tunnel for the external socket, if the server wants one
+    async fn get_stun_tunnel(&self) -> Result<Option<StunTunnel>, Error> {
+        let server = match self.servers.get(self.current_server_index) {
+            Some(server) if server.stun_ping_port != 0 => server,
+            _ => return Ok(None),
+        };
+        let interface = self.wg.get_interface().await?;
+        let peer = interface
+            .peers
+            .get(&server.public_key)
+            .ok_or(Error::NoStunPeer)?;
+        let server_ip = peer
+            .allowed_ips
+            .iter()
+            .find_map(|net| match net.addr() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .ok_or(Error::BadStunPeer)?;
+        let endpoint_ip = peer.endpoint.ok_or(Error::BadStunPeer)?.ip();
+
+        StunTunnel::new(
+            interface.private_key.ok_or(Error::StunNotConfigured)?,
+            &server.public_key,
+            (endpoint_ip, server.stun_ping_port).into(),
+            self.node_ip.ok_or(Error::StunNotConfigured)?,
+            SocketAddrV4::new(server_ip, server.stun_plaintext_port),
+        )
+        .map(Some)
+    }
+
     async fn handle_rx(&mut self, payload: &[u8], src_addr: &SocketAddr) -> Result<(), Error> {
+        if let Some(tunnel) = self.stun_session.as_mut().and_then(|s| s.tunnel.as_mut()) {
+            if *src_addr != tunnel.endpoint() {
+                return self.handle_ping_rx(payload, src_addr).await;
+            }
+
+            let received = tunnel.receive(payload);
+            let server = tunnel.server();
+            if let Some(sockets) = self.sockets.as_ref() {
+                for reply in &received.replies {
+                    sockets.ext_socket.send_to(reply, src_addr).await?;
+                }
+            }
+            if let Some(payload) = received.payload {
+                self.try_handle_stun_rx(&payload, &server).await?;
+            }
+            return Ok(());
+        }
+
         if self.try_handle_stun_rx(payload, src_addr).await? {
             return Ok(());
         }
@@ -861,10 +936,11 @@ impl<Wg: WireGuard, E: Backoff> Runtime for State<Wg, E> {
     }
 }
 
-#[derive(Debug)]
 struct StunSession {
     wg: StunRequest,
     udp: StunRequest,
+    /// Carries the `udp` request. Without it, the request is sent in plain text
+    tunnel: Option<StunTunnel>,
 }
 
 #[derive(Debug)]
@@ -886,12 +962,23 @@ impl StunSession {
         wg: SocketAddr,
         socket_via_ext: &UdpSocket,
         udp: SocketAddr,
+        mut tunnel: Option<StunTunnel>,
     ) -> Result<Self, Error> {
         let wg_stun = stun_msg::new_request()?;
         let udp_stun = stun_msg::new_request()?;
+        // Where the request is for, where it's sent, and what is sent
+        let (udp, udp_endpoint, udp_packet) = match tunnel.as_mut() {
+            Some(tunnel) => (
+                tunnel.server(),
+                tunnel.endpoint(),
+                tunnel.send(&udp_stun.1)?,
+            ),
+            None => (udp, udp, udp_stun.1),
+        };
         telio_log_debug!(
-            "Sending stun: {} for ses: {:?}",
+            "Sending stun: {} via {} for ses: {:?}",
             &udp,
+            &udp_endpoint,
             udp_stun.0.as_bytes()
         );
         telio_log_debug!(
@@ -905,14 +992,15 @@ impl StunSession {
             return Err(Error::IOError(err));
         }
 
-        if let Err(err) = socket_via_ext.send_to(&udp_stun.1, udp).await {
-            telio_log_debug!("plain stun send_to error");
+        if let Err(err) = socket_via_ext.send_to(&udp_packet, udp_endpoint).await {
+            telio_log_debug!("external stun send_to error");
             return Err(Error::IOError(err));
         }
 
         Ok(Self {
             wg: StunRequest::Waiting(wg, wg_stun.0),
             udp: StunRequest::Waiting(udp, udp_stun.0),
+            tunnel,
         })
     }
 
@@ -949,7 +1037,8 @@ impl StunRequest {
                 let (sa, id) = stun_msg::decode_response(payload)?;
 
                 if &id != tid {
-                    telio_log_warn!("Unexpected stun packet from {}", src_addr);
+                    // Normal with a tunnel: both requests go to the same address inside it
+                    telio_log_debug!("Stun packet from {} is for another request", src_addr);
                     return Ok(false);
                 }
                 telio_log_debug!(
@@ -1934,7 +2023,104 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn external_socket_uses_a_tunnel_when_the_server_wants_it() {
+        let secret_key = SecretKey::r#gen();
+        let server_key = SecretKey::r#gen();
+        let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+        let peer = StunPeerSockets {
+            peer_sock_v4: bind().await.expect("peer sock v4"),
+            peer_sock_v6: None,
+            ping_sock: bind().await.expect("ping sock"),
+            stun_sock: bind().await.expect("stun sock"),
+        };
+        let stun_ping_port = peer.stun_sock.local_addr().unwrap().port();
+        let internal_port = peer.peer_sock_v4.local_addr().unwrap().port();
+        let server = Server {
+            public_key: server_key.public(),
+            stun_port: 55555,
+            stun_plaintext_port: internal_port,
+            stun_ping_port,
+            ..Default::default()
+        };
+
+        let interface = Interface {
+            private_key: Some(secret_key.clone()),
+            listen_port: Some(12345),
+            peers: [(
+                server.public_key,
+                Peer {
+                    public_key: server.public_key,
+                    allowed_ips: vec![IpNet::new(Ipv4Addr::LOCALHOST.into(), 32).unwrap()],
+                    endpoint: Some((Ipv4Addr::LOCALHOST, 55555).into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut wg = MockWireGuard::default();
+        wg.expect_get_interface()
+            .returning(move || Ok(interface.clone()));
+        wg.expect_get_link_state().returning(|_| Ok(None));
+
+        let mut env = prepare_test_env_with_server_weights_and_mockwg(
+            None,
+            vec![server],
+            vec![peer],
+            wg,
+            false,
+        )
+        .await;
+        env.configure_env().await;
+
+        let wg_endpoint = SocketAddr::new([2, 2, 2, 2].into(), 22222);
+        await_timeout!(stun_reply(
+            &env.peers[0].peer_sock_v4,
+            MappedAddress::new(wg_endpoint)
+        ));
+
+        // The other request comes through a tunnel to the server's other port
+        let stun_sock = &env.peers[0].stun_sock;
+        let mut tunnel = tunnel::tests::TestServer::new(server_key, &secret_key.public());
+        let udp_endpoint = SocketAddr::new([1, 1, 1, 1].into(), 11111);
+        let mut buf = [0; MAX_PACKET_SIZE];
+        let client = loop {
+            let (size, client) = await_timeout!(stun_sock.recv_from(&mut buf)).expect("recv");
+            let (reply, request) = tunnel.receive(&buf[..size]);
+            if let Some(reply) = reply {
+                // Something unencrypted doesn't disturb the tunnel
+                stun_sock.send_to(b"garbage", client).await.expect("send");
+                stun_sock.send_to(&reply, client).await.expect("send");
+            }
+            if let Some(request) = request {
+                let (src, dst, request) = tunnel::tests::parse(&request);
+                assert_eq!(*src.ip(), NODE_IP);
+                assert_eq!(dst, SocketAddrV4::new(Ipv4Addr::LOCALHOST, internal_port));
+                let answer = stun_answer(&request, XorMappedAddress::new(udp_endpoint));
+                let answer = tunnel.send(dst, src, &answer);
+                stun_sock.send_to(&answer, client).await.expect("send");
+                break client;
+            }
+        };
+
+        let (_, candidates) = await_timeout!(env.change_event.recv()).expect("got event");
+        assert_eq!(
+            candidates,
+            vec![EndpointCandidate {
+                udp: udp_endpoint,
+                wg: wg_endpoint,
+            }]
+        );
+        let ext_socket = env.stun_provider.get_ext_socket_addr().await;
+        assert_eq!(ext_socket, Some(client));
+
+        env.stun_provider.stop().await;
+    }
+
     // Test helpers
+
+    const NODE_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 1, 1);
 
     struct StunPeerSockets {
         /// This socket represent a socket that is listening in remote peer.
@@ -2154,16 +2340,18 @@ mod tests {
     }
 
     async fn stun_reply<A: Into<rfc5389::Attribute>>(sock: &UdpSocket, attribute: A) {
+        let mut buf = [0; MAX_PACKET_SIZE];
+        let (size, addr) = await_timeout!(sock.recv_from(&mut buf)).expect("stun_recv");
+        let packet = stun_answer(&buf[..size], attribute);
+        sock.send_to(&packet, addr).await.expect("ok");
+    }
+
+    fn stun_answer<A: Into<rfc5389::Attribute>>(payload: &[u8], attribute: A) -> Vec<u8> {
         use bytecodec::{DecodeExt, EncodeExt};
         use stun_codec::{
             Message, MessageClass, MessageDecoder, MessageEncoder,
             rfc5389::{Attribute, attributes::Software, methods::BINDING},
         };
-
-        // Recv and decode
-        let mut buf = [0; MAX_PACKET_SIZE];
-        let (size, addr) = await_timeout!(sock.recv_from(&mut buf)).expect("stun_recv");
-        let payload = &buf[..size];
 
         let mut decoder = MessageDecoder::<Attribute>::new();
         let request = decoder
@@ -2186,11 +2374,9 @@ mod tests {
         );
         msg.add_attribute(attribute.into());
 
-        let packet = MessageEncoder::new()
+        MessageEncoder::new()
             .encode_into_bytes(msg)
-            .expect("encode");
-
-        sock.send_to(&packet, addr).await.expect("ok");
+            .expect("encode")
     }
 
     async fn jump_to_next_session_start(poll_interval: Duration) {
@@ -2206,6 +2392,7 @@ mod tests {
             self.stun_provider
                 .configure_with_ext_socket_addr(
                     self.stun_servers.clone(),
+                    Some(NODE_IP),
                     self.ipv6,
                     self.socket_pool.clone(),
                     Ipv4Addr::LOCALHOST,
