@@ -2753,6 +2753,13 @@ impl TaskRuntime for Runtime {
                         |e| {
                             telio_log_warn!("WireGuard controller failure: {:?}. Ignoring", e);
                         });
+                // Endpoints can't be found without the port. Don't wait for the next poll,
+                // which would delay direct connections by a whole interval.
+                for ep in self.entities.endpoint_providers().iter() {
+                    if let Err(err) = ep.trigger_endpoint_candidates_discovery(true).await {
+                        telio_log_debug!("Failed to trigger: {}", err);
+                    }
+                }
                 Ok(())
             },
 
