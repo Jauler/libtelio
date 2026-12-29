@@ -981,6 +981,19 @@ dictionary FeatureDirect {
     FeatureEndpointProvidersOptimization? endpoint_providers_optimization;
     /// Configurable features for UPNP endpoint provider
     FeatureUpnp? upnp_features;
+    /// Connect directly only to peers with enough traffic, and relay the others
+    /// [default disabled, every peer is connected directly when possible]
+    FeatureOnDemandDirect? on_demand;
+};
+
+/// When to use a direct connection. Speed is rx and tx of a peer together, averaged over 10s
+dictionary FeatureOnDemandDirect {
+    /// Connect directly from this speed [default 500]
+    u64 upgrade_bytes_per_sec;
+    /// A direct connection below this speed is idle. Not above upgrade_bytes_per_sec [default 100]
+    u64 idle_bytes_per_sec;
+    /// Go back to the relay after being idle for this long. At least 15s [default 60s]
+    u64 idle_timeout_secs;
 };
 
 /// Avoid sending periodic messages to peers with no traffic reported by wireguard

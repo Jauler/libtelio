@@ -6,6 +6,7 @@ pub mod endpoint_providers;
 pub mod endpoint_state;
 pub mod error;
 pub mod last_rx_time_provider;
+pub mod on_demand;
 pub mod ping_pong_handler;
 pub mod session_keeper;
 pub mod upgrade_sync;
