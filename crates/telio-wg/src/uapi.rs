@@ -230,7 +230,8 @@ impl From<get::Device> for Interface {
     fn from(item: get::Device) -> Self {
         Self {
             private_key: item.private_key.map(|pk| SecretKey::new(*pk)),
-            listen_port: Some(item.listen_port),
+            // The kernel says 0 as long as the interface is down
+            listen_port: Some(item.listen_port).filter(|port| *port > 0),
             fwmark: item.fwmark,
             peers: item
                 .peers
@@ -839,6 +840,21 @@ errno=0
             interface: Some(Interface::default()),
         };
         assert_eq!(response_from_str(resp_str), Ok(resp));
+    }
+
+    #[test]
+    fn zero_listen_port_of_a_device_becomes_none() {
+        let device = |listen_port| get::Device {
+            ifindex: 1,
+            ifname: "wg0".to_owned(),
+            private_key: None,
+            public_key: None,
+            listen_port,
+            fwmark: 0,
+            peers: vec![],
+        };
+        assert_eq!(Interface::from(device(0)).listen_port, None);
+        assert_eq!(Interface::from(device(51820)).listen_port, Some(51820));
     }
 
     #[test]
