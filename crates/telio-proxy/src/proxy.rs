@@ -31,6 +31,9 @@ type SocketMuteMap = HashMap<PublicKey, (Arc<UdpSocket>, Option<PinnedSleep<Publ
 
 const SOCK_BUF_SZ: usize = 212992;
 
+/// How many packets wait for the WG listen port to become known
+const MAX_EARLY_PACKETS: usize = 128;
+
 #[derive(Debug, thiserror::Error)]
 /// Custom `UdpProxy` error
 pub enum Error {
@@ -136,6 +139,10 @@ struct StateEgress {
     sockets: SocketMuteMap,
     input: Rx<(PublicKey, DataMsg)>,
     wg_addr: Option<SocketAddr>,
+    /// Packets that came before the WG listen port was known for the first time, `None` after.
+    /// The relay connects before that, and the answer to our first handshake is easily among
+    /// them. Without it WG only tries again after 5 s.
+    early_packets: Option<Vec<(PublicKey, DataMsg)>>,
     conn_state: Result<(), std::io::ErrorKind>,
     update_socket: Tx<(PublicKey, Arc<UdpSocket>)>,
     peer_socket_backoffs: HashMap<PublicKey, (ExponentialBackoff, PinnedSleep<PublicKey>)>,
@@ -161,6 +168,7 @@ impl UdpProxy {
                 sockets: HashMap::new(),
                 input: io.relay.rx,
                 wg_addr: None,
+                early_packets: Some(Vec::new()),
                 conn_state: Err(ErrorKind::NotConnected),
                 update_socket,
                 peer_socket_backoffs: HashMap::new(),
@@ -224,6 +232,9 @@ impl Proxy for UdpProxy {
                     wg_addr
                 );
                 state.wg_addr = wg_addr;
+            }
+            if wg_addr.is_some() {
+                state.send_early_packets().await;
             }
             Ok(())
         })
@@ -326,6 +337,16 @@ impl StateEgress {
         Ok(())
     }
 
+    async fn send_early_packets(&mut self) {
+        let packets = self.early_packets.take().unwrap_or_default();
+        if !packets.is_empty() {
+            telio_log_debug!("Sending {} packets that waited for WG", packets.len());
+        }
+        for (pk, msg) in packets {
+            self.send_outbound_data(pk, msg).await;
+        }
+    }
+
     async fn send_outbound_data(&mut self, pk: PublicKey, msg: DataMsg) {
         match (self.sockets.get(&pk), self.wg_addr) {
             (Some((socket, None)), Some(wg_addr)) => {
@@ -346,6 +367,12 @@ impl StateEgress {
                 telio_log_debug!("Dropping packet for muted peer {pk:?}");
             }
             (Some(_), None) => {
+                if let Some(early) = &mut self.early_packets {
+                    if early.len() < MAX_EARLY_PACKETS {
+                        early.push((pk, msg));
+                        return;
+                    }
+                }
                 self.handle_error(
                     std::io::Error::new(ErrorKind::AddrNotAvailable, "WG listen port not known"),
                     Some(pk),
@@ -761,6 +788,102 @@ mod tests {
         ts.stop().await;
     }
 
+    async fn wait_for_early_packets(ts: &TestSystem, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let early = task_exec!(&ts.proxy.task_egress, async move |state| {
+                    Ok(state.early_packets.as_ref().map(Vec::len))
+                })
+                .await
+                .expect("task_exec failed");
+                if early == Some(count) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the packets were not kept");
+    }
+
+    #[tokio::test]
+    async fn test_packets_wait_for_the_first_wg_port() {
+        let mut ts = TestSystem::start().await;
+        let pks = ts.create_peers_without_wg_port(2).await;
+
+        ts.relay.send(pks[0], DataMsg::new(b"response")).await;
+        ts.relay.send(pks[1], DataMsg::new(b"other")).await;
+        ts.relay.send(pks[0], DataMsg::new(b"data")).await;
+        wait_for_early_packets(&ts, 3).await;
+
+        // Still not known, so nothing changes
+        ts.proxy.set_wg_address(None).await.unwrap();
+        wait_for_early_packets(&ts, 3).await;
+
+        let wg_addr = ts.wg.addr();
+        ts.proxy.set_wg_address(Some(wg_addr)).await.unwrap();
+        ts.relay.send(pks[0], DataMsg::new(b"later")).await;
+        for expected in [
+            (pks[0], b"response".as_slice()),
+            (pks[1], b"other"),
+            (pks[0], b"data"),
+            (pks[0], b"later"),
+        ] {
+            ts.wg.expect_recv(&[expected]).await;
+        }
+
+        ts.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_early_packets_of_removed_or_muted_peers_are_dropped() {
+        let mut ts = TestSystem::start().await;
+        let pks = ts.create_peers_without_wg_port(3).await;
+
+        for pk in &pks {
+            ts.relay.send(*pk, DataMsg::new(b"early")).await;
+        }
+        wait_for_early_packets(&ts, 3).await;
+        ts.proxy
+            .configure(Config {
+                peers: pks[1..].iter().copied().collect(),
+            })
+            .await
+            .expect("UdpProxy::configure() failed");
+        ts.proxy
+            .mute_peer(pks[1], Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
+
+        let wg_addr = ts.wg.addr();
+        ts.proxy.set_wg_address(Some(wg_addr)).await.unwrap();
+        // They are sent in order, so the others would have come first
+        ts.wg.expect_recv(&[(pks[2], b"early")]).await;
+
+        ts.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_early_packets_are_limited() {
+        let mut ts = TestSystem::start().await;
+        let pks = ts.create_peers_without_wg_port(1).await;
+
+        for i in 0..=MAX_EARLY_PACKETS {
+            ts.relay.send(pks[0], DataMsg::new(&[i as u8])).await;
+        }
+        wait_for_early_packets(&ts, MAX_EARLY_PACKETS).await;
+
+        let wg_addr = ts.wg.addr();
+        ts.proxy.set_wg_address(Some(wg_addr)).await.unwrap();
+        ts.relay.send(pks[0], DataMsg::new(b"later")).await;
+        for i in 0..MAX_EARLY_PACKETS {
+            ts.wg.expect_recv(&[(pks[0], &[i as u8])]).await;
+        }
+        ts.wg.expect_recv(&[(pks[0], b"later")]).await;
+
+        ts.stop().await;
+    }
+
     #[tokio::test]
     async fn test_muted_peer_drop_keeps_conn_ok() {
         let mut ts = TestSystem::start().await;
@@ -1028,6 +1151,16 @@ mod tests {
             }
 
             pub async fn create_peers(&mut self, peers: usize) -> Vec<PublicKey> {
+                let pks = self.create_peers_without_wg_port(peers).await;
+                self.proxy
+                    .set_wg_address(Some(self.wg.addr()))
+                    .await
+                    .expect("set_wg_address() failed");
+                pks
+            }
+
+            /// As right after start
+            pub async fn create_peers_without_wg_port(&mut self, peers: usize) -> Vec<PublicKey> {
                 let mut pks = Vec::new();
                 for _ in 0..peers {
                     let pk = SecretKey::gen().public();
@@ -1040,10 +1173,6 @@ mod tests {
                     })
                     .await
                     .expect("UdpProxy::configure() failed");
-                self.proxy
-                    .set_wg_address(Some(self.wg.addr()))
-                    .await
-                    .expect("set_wg_address() failed");
 
                 self.wg.peers = self
                     .proxy
