@@ -356,7 +356,8 @@ pub struct FeatureEndpointProvidersOptimization {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct FeatureDerp {
-    /// Tcp keepalive set on derp server's side [default 15s]
+    /// Idle time in seconds before a TCP keepalive is sent. Requested from the derp server for its
+    /// side and set on our side of the connection [default 15s for the server, 25s for us]
     pub tcp_keepalive: Option<u32>,
     /// Derp will send empty messages after this many seconds of not sending/receiving any data [default 60s]
     pub derp_keepalive: Option<u32>,
