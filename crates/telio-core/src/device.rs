@@ -642,6 +642,14 @@ impl Device {
         })
     }
 
+    /// Bytes received from and sent to each WireGuard peer, as WireGuard counts them. Includes
+    /// internal peers. The counters start over when a peer or the adapter is created again.
+    pub fn peer_traffic(&self) -> Result<HashMap<PublicKey, (u64, u64)>> {
+        self.async_runtime()?.block_on(async {
+            task_exec!(self.rt()?, async move |s| Ok(s.peer_traffic().await)).await?
+        })
+    }
+
     pub fn start(&mut self, config: DeviceConfig) -> Result {
         if self.is_running() {
             return Err(Error::AlreadyStarted);
@@ -1750,6 +1758,18 @@ impl Runtime {
             }
         }
         Ok(nodes)
+    }
+
+    async fn peer_traffic(&self) -> Result<HashMap<PublicKey, (u64, u64)>> {
+        let wgi = self.entities.wireguard_interface.get_interface().await?;
+        Ok(wgi
+            .peers
+            .iter()
+            .map(|(key, peer)| {
+                let rx_bytes = peer.rx_bytes.unwrap_or_default();
+                (*key, (rx_bytes, peer.tx_bytes.unwrap_or_default()))
+            })
+            .collect())
     }
 
     async fn build_starcast(&self) -> Result<Option<StarcastEntities>> {
