@@ -10,7 +10,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use telio_utils::telio_log_warn;
+use telio_utils::{telio_log_debug, telio_log_warn};
 
 use crate::io::{
     chan::{Rx, Tx},
@@ -166,7 +166,7 @@ where
             }
         }));
 
-        println!("task started - {}", S::NAME);
+        telio_log_debug!("task started - {}", S::NAME);
 
         Self {
             stop,
@@ -200,7 +200,7 @@ where
 
     /// Stop task
     pub async fn stop(mut self) -> StopResult<S::Err> {
-        println!("task stopped - {}", S::NAME);
+        telio_log_debug!("task stopped - {}", S::NAME);
         self.stop.notify_one();
         let join = match self.join.take() {
             Some(v) => v,
