@@ -38,33 +38,13 @@ pub const KEY_SIZE: usize = 32;
 
 /// Secret key type
 #[derive(
-    Default,
-    Debug,
-    PartialOrd,
-    Ord,
-    PartialEq,
-    Eq,
-    Hash,
-    Clone,
-    Serialize,
-    Deserialize,
-    ZeroizeOnDrop,
+    Default, PartialOrd, Ord, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, ZeroizeOnDrop,
 )]
 pub struct SecretKey(Hidden<[u8; KEY_SIZE]>);
 
 /// ECDH shared secret
 #[derive(
-    Default,
-    Debug,
-    PartialOrd,
-    Ord,
-    PartialEq,
-    Eq,
-    Hash,
-    Clone,
-    Serialize,
-    Deserialize,
-    ZeroizeOnDrop,
+    Default, PartialOrd, Ord, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, ZeroizeOnDrop,
 )]
 pub struct SharedSecret(Hidden<[u8; KEY_SIZE]>);
 
@@ -126,8 +106,20 @@ pub fn smaller_key_in_meshnet_canonical_order<'a>(
 }
 
 /// Preshared key type
-#[derive(Default, Debug, PartialOrd, Ord, PartialEq, Eq, Hash, Clone, ZeroizeOnDrop)]
+#[derive(Default, PartialOrd, Ord, PartialEq, Eq, Hash, Clone, ZeroizeOnDrop)]
 pub struct PresharedKey(pub Hidden<[u8; KEY_SIZE]>);
+
+// `Hidden` only masks in release builds, which is fine for names and addresses, but not for keys
+macro_rules! mask_in_debug_output {
+    ($($t:ident),+) => {
+        $(impl fmt::Debug for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($t), "(****)"))
+            }
+        })+
+    };
+}
+mask_in_debug_output!(SecretKey, SharedSecret, PresharedKey);
 
 /// Error returned when parsing fails for SecretKey or PublicKey.
 #[derive(Debug, thiserror::Error)]
@@ -398,10 +390,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
-    fn secrets_printing_in_debug_mode() {
-        assert_eq!("SecretKey([184, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 122])", &format!("{:?}", *SK));
-        assert_eq!("PresharedKey([186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186, 186])", &format!("{:?}", *PSK));
+    fn secrets_are_masked_in_every_build() {
+        assert_eq!("SecretKey(****)", format!("{:?}", *SK));
+        assert_eq!("PresharedKey(****)", format!("{:?}", *PSK));
+        assert_eq!("SharedSecret(****)", format!("{:?}", SK.ecdh(&PK)));
     }
 
     #[test]
