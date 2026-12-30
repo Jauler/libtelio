@@ -512,6 +512,17 @@ impl Peer {
     }
 }
 
+impl Cmd {
+    /// The command as text for logs
+    pub fn without_secrets(&self) -> String {
+        self.to_string()
+            .lines()
+            .filter(|line| !line.starts_with("private_key=") && !line.starts_with("preshared_key="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 impl Display for Cmd {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
@@ -786,6 +797,36 @@ mod tests {
     use itertools::iproduct;
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
+
+    #[test]
+    fn logged_commands_have_no_secrets() {
+        let secret = SecretKey::gen();
+        let peer = SecretKey::gen().public();
+        let preshared = PresharedKey::new([7; 32]);
+        let cmd = Cmd::Set(
+            Interface {
+                private_key: Some(secret.clone()),
+                listen_port: Some(12912),
+                peers: BTreeMap::from([(
+                    peer,
+                    Peer {
+                        public_key: peer,
+                        preshared_key: Some(preshared),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let (secret, preshared) = (hex::encode(secret.as_bytes()), hex::encode([7; 32]));
+        let sent = cmd.to_string();
+        assert!(sent.contains(&secret) && sent.contains(&preshared));
+
+        let logged = cmd.without_secrets();
+        assert!(!logged.contains(&secret) && !logged.contains(&preshared));
+        assert!(logged.contains("listen_port=12912") && logged.contains(&hex::encode(peer)));
+    }
 
     #[test]
     fn bytes_data_overflow() -> Result<(), Error> {
