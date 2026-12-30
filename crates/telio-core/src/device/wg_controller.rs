@@ -16,6 +16,7 @@ use telio_dns::DnsResolver;
 #[cfg(feature = "enable_firewall")]
 use telio_firewall::firewall::{Firewall, FirewallDynamicState, Permissions, FILE_SEND_PORT};
 use telio_model::{
+    config::DirectMode,
     constants::{VPN_EXTERNAL_IPV4, VPN_INTERNAL_IPV4, VPN_INTERNAL_IPV6},
     features::Features,
     mesh::{LinkState, NodeState},
@@ -96,6 +97,9 @@ pub async fn consolidate_wg_state(
         };
 
     if let Some(on_demand) = entities.on_demand() {
+        let requested = requested_state.meshnet_config.iter();
+        let requested = requested.flat_map(|c| c.peers.iter().flatten());
+        on_demand.set_modes(requested.map(|p| (p.base.public_key, p.direct_mode)));
         let peers = entities.wireguard_interface.get_interface().await?.peers;
         on_demand.sample(&peers, Instant::now());
     }
@@ -999,8 +1003,10 @@ async fn build_requested_meshnet_peers_list<
             .map(|(t, _)| t.elapsed());
         let checked_endpoint = checked_endpoints.get(public_key);
         let proxy_endpoint = proxy_endpoints.get(public_key);
+        let direct_mode = on_demand.map(|d| d.mode(public_key)).unwrap_or_default();
         let upgrade_request_endpoint = upgrade_request_endpoints
             .get(public_key)
+            .filter(|_| direct_mode != DirectMode::Never)
             .map(|ur| ur.endpoint);
 
         // Handshake packets are not counted by the interface
@@ -1045,12 +1051,12 @@ async fn build_requested_meshnet_peers_list<
             .is_some_and(|d| !d.is_direct_wanted(public_key, is_direct))
             && upgrade_request_endpoint.is_none()
             && relay_endpoint.is_some()
-            && (!is_direct || is_relay_connected);
+            && (!is_direct || is_relay_connected || direct_mode == DirectMode::Never);
 
         // Select actual endpoint
         let (selected_remote_endpoint, selected_local_endpoint) = if is_relay_preferred {
             if is_direct {
-                telio_log_info!("Moving quiet peer {public_key:?} to the relay");
+                telio_log_info!("Moving peer {public_key:?} to the relay, mode {direct_mode:?}");
             }
             (relay_endpoint, None)
         } else {
@@ -1083,6 +1089,12 @@ async fn build_requested_meshnet_peers_list<
                 ) {
                     // If peer is offline according to derp, we turn off keepalives.
                     None
+                } else if direct_mode == DirectMode::Always {
+                    // Only peers with contact get upgraded, and without traffic there is none
+                    let proxying = requested_state.keepalive_periods.proxying;
+                    proxying
+                        .filter(|secs| *secs != 0)
+                        .or(Some(requested_state.keepalive_periods.direct))
                 } else {
                     requested_state.keepalive_periods.proxying
                 }
@@ -2113,6 +2125,11 @@ mod tests {
                 );
             }
             self.on_demand = Some(on_demand);
+        }
+
+        /// To be called after `when_on_demand`
+        fn when_direct_mode(&mut self, pk: PublicKey, mode: DirectMode) {
+            self.on_demand.as_ref().unwrap().set_modes([(pk, mode)]);
         }
 
         fn create_default_stun_ep(paused: bool) -> MockEndpointProvider {
@@ -3426,6 +3443,142 @@ mod tests {
                 Some(Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW)),
             )]);
             f.then_keeper_add_node(vec![(pub_key, ips[0], None, ON_DEMAND_KEEPALIVE)]);
+
+            f.consolidate_peers().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_peer_which_is_always_direct_is_upgraded() {
+        let (mut f, pub_key, ips) = on_demand_fixture(ON_DEMAND_PROXY_EP);
+        f.when_on_demand(pub_key, 0, 100);
+        f.when_direct_mode(pub_key, DirectMode::Always);
+        let session = when_on_demand_endpoint_is_validated(&mut f, pub_key);
+        f.when_upgrade_requests(vec![]);
+        f.stun_ep_provider
+            .as_mut()
+            .unwrap()
+            .expect_unpause()
+            .once()
+            .returning(|| ());
+
+        f.then_add_peer(vec![(
+            pub_key,
+            ON_DEMAND_DIRECT_EP,
+            Some(ON_DEMAND_KEEPALIVE),
+            ips.iter().map(|ip| (*ip).into()).collect(),
+            ips.clone(),
+        )]);
+        f.then_request_upgrade(vec![(
+            pub_key,
+            ON_DEMAND_DIRECT_EP,
+            SocketAddr::from(([192, 168, 0, 2], 15)),
+            session,
+        )]);
+        f.then_proxy_mute(vec![(
+            pub_key,
+            Some(Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW)),
+        )]);
+        f.then_keeper_add_node(vec![(pub_key, ips[0], None, ON_DEMAND_KEEPALIVE)]);
+
+        f.consolidate_peers().await;
+    }
+
+    #[tokio::test]
+    async fn only_relayed_peers_which_are_always_direct_get_a_keepalive() {
+        for (relayed, wanted) in [
+            (None, ON_DEMAND_KEEPALIVE),
+            (Some(0), ON_DEMAND_KEEPALIVE),
+            (Some(70), 70),
+        ] {
+            let (mut f, pub_key, _) = on_demand_fixture_with(ON_DEMAND_PROXY_EP, relayed);
+            let other = SecretKey::gen().public();
+            f.when_requested_meshnet_config(vec![
+                (pub_key, vec![IpAddr::from([1, 2, 3, 4])]),
+                (other, vec![IpAddr::from([1, 2, 3, 5])]),
+            ]);
+            f.when_on_demand(pub_key, 0, 100);
+            f.when_direct_mode(pub_key, DirectMode::Always);
+            let on_demand = f.on_demand.as_ref();
+            let mut wg = MockWireGuard::new();
+            wg.expect_get_interface()
+                .returning(|| Ok(Interface::default()));
+            wg.expect_time_since_last_rx().returning(|_| Ok(None));
+            wg.expect_get_link_state().returning(|_| Ok(None));
+            let proxy = [(pub_key, 1), (other, 2)]
+                .map(|(pk, port)| (pk, vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+
+            let peers = build_requested_meshnet_peers_list::<
+                _,
+                MockCrossPingCheckTrait,
+                MockUpgradeSyncTrait,
+            >(
+                &f.requested_state,
+                &wg,
+                None,
+                None,
+                &proxy.into(),
+                &Default::default(),
+                on_demand,
+                true,
+                &f.features,
+            )
+            .await
+            .unwrap();
+            let keepalive = |pk| peers[pk].peer.persistent_keepalive_interval;
+            assert_eq!(keepalive(&pub_key), Some(wanted));
+            assert_eq!(keepalive(&other), relayed);
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_peer_which_is_always_direct_stays() {
+        let (mut f, pub_key, _) = on_demand_fixture(ON_DEMAND_DIRECT_EP);
+        f.when_on_demand(pub_key, 0, 100);
+        f.when_direct_mode(pub_key, DirectMode::Always);
+        f.when_cross_check_validated_endpoints(vec![]);
+        f.when_upgrade_requests(vec![]);
+
+        f.consolidate_peers().await;
+    }
+
+    #[tokio::test]
+    async fn busy_peer_which_is_never_direct_stays_on_the_relay() {
+        let (mut f, pub_key, _) = on_demand_fixture(ON_DEMAND_PROXY_EP);
+        f.when_on_demand(pub_key, 1_000_000, 0);
+        f.when_direct_mode(pub_key, DirectMode::Never);
+        when_on_demand_endpoint_is_validated(&mut f, pub_key);
+        f.when_upgrade_requests(vec![(pub_key, ON_DEMAND_DIRECT_EP, Instant::now())]);
+        f.session_keeper
+            .expect_remove_node()
+            .with(eq(pub_key))
+            .returning(|_| Ok(()));
+
+        f.consolidate_peers().await;
+    }
+
+    #[tokio::test]
+    async fn direct_peer_which_should_never_be_is_moved_to_the_relay() {
+        for is_relay_connected in [true, false] {
+            let (mut f, pub_key, ips) = on_demand_fixture(ON_DEMAND_DIRECT_EP);
+            f.when_on_demand(pub_key, 1_000_000, 0);
+            f.when_direct_mode(pub_key, DirectMode::Never);
+            f.is_relay_connected = is_relay_connected;
+            f.when_cross_check_validated_endpoints(vec![]);
+            f.when_upgrade_requests(vec![(pub_key, ON_DEMAND_DIRECT_EP, Instant::now())]);
+
+            f.then_add_peer(vec![(
+                pub_key,
+                ON_DEMAND_PROXY_EP,
+                None,
+                ips.iter().map(|ip| (*ip).into()).collect(),
+                ips.clone(),
+            )]);
+            f.session_keeper
+                .expect_remove_node()
+                .once()
+                .with(eq(pub_key))
+                .returning(|_| Ok(()));
 
             f.consolidate_peers().await;
         }

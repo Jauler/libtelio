@@ -1172,6 +1172,17 @@ dictionary PeerBase {
     HiddenString? nickname;
 };
 
+/// When a peer is connected directly instead of through the relay. Only has an effect together with
+/// the feature `direct.on_demand`, otherwise all peers are connected directly if possible.
+enum DirectMode {
+    /// While there is enough traffic
+    "OnDemand",
+    /// Whenever possible
+    "Always",
+    /// Not even when the peer asks for it
+    "Never",
+};
+
 /// Description of a peer
 dictionary Peer {
     /// The base object describing a peer
@@ -1194,6 +1205,8 @@ dictionary Peer {
     /// its own meshnet addresses. Any number of peers can have subnets routed at the
     /// same time, independently of the exit node.
     sequence<IpNet> routed_subnets = [];
+    /// When the peer is connected directly
+    DirectMode direct_mode = "OnDemand";
 };
 
 /// Representation of a server, which might be used

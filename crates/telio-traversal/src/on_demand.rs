@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use telio_crypto::PublicKey;
-use telio_model::features::FeatureOnDemandDirect;
+use telio_model::{config::DirectMode, features::FeatureOnDemandDirect};
 use telio_utils::{Instant, telio_log_debug, telio_log_warn};
 use telio_wg::{DynamicWg, WireGuard, uapi::Peer};
 
@@ -32,12 +32,14 @@ pub trait UpgradeGate: Send + Sync {
     async fn is_upgrade_wanted(&self, public_key: &PublicKey) -> bool;
 }
 
-/// Traffic of every peer, and the decision based on it
+/// Traffic of every peer, and the decision based on it, unless the peer's mode makes it
 pub struct OnDemandDirect {
     upgrade_bytes: u64,
     idle_bytes: u64,
     idle_timeout: Duration,
     meters: Mutex<Meters>,
+    /// Only of the peers which don't depend on traffic
+    modes: Mutex<HashMap<PublicKey, DirectMode>>,
 }
 
 #[derive(Default)]
@@ -76,7 +78,25 @@ impl OnDemandDirect {
             idle_bytes: idle_bytes_per_sec.saturating_mul(window),
             idle_timeout,
             meters: Default::default(),
+            modes: Default::default(),
         }
+    }
+
+    /// Replace the modes of all peers
+    pub fn set_modes(&self, modes: impl IntoIterator<Item = (PublicKey, DirectMode)>) {
+        *self.modes.lock() = modes
+            .into_iter()
+            .filter(|(_, mode)| *mode != DirectMode::OnDemand)
+            .collect();
+    }
+
+    /// The mode of a peer
+    pub fn mode(&self, public_key: &PublicKey) -> DirectMode {
+        self.modes
+            .lock()
+            .get(public_key)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Update the traffic of all peers from the counters reported by WireGuard
@@ -97,9 +117,14 @@ impl OnDemandDirect {
         }
     }
 
-    /// Whether the peer has enough traffic to be directly connected. The limit is lower for a peer
-    /// which already is, so that it doesn't alternate between the paths.
+    /// Whether the peer should be directly connected, because of its mode or its traffic. The limit
+    /// is lower for a peer which already is, so that it doesn't alternate between the paths.
     pub fn is_direct_wanted(&self, public_key: &PublicKey, is_direct: bool) -> bool {
+        match self.mode(public_key) {
+            DirectMode::Always => return true,
+            DirectMode::Never => return false,
+            DirectMode::OnDemand => {}
+        }
         let meters = self.meters.lock();
         let (Some(now), Some(meter)) = (meters.sampled_at, meters.peers.get(public_key)) else {
             return false;
@@ -247,6 +272,33 @@ mod tests {
         assert!(!f.wanted(true));
         let other = SecretKey::r#gen().public();
         assert!(!f.on_demand.is_direct_wanted(&other, true));
+    }
+
+    #[test]
+    fn mode_wins_over_traffic() {
+        let mut f = Fixture::new(500, 100, 60);
+        f.on_demand.set_modes([(f.pk, DirectMode::Always)]);
+        assert!(f.wanted(false) && f.wanted(true));
+
+        f.run(1, 1_000_000);
+        f.on_demand.set_modes([(f.pk, DirectMode::Never)]);
+        assert!(!f.wanted(false) && !f.wanted(true));
+
+        // The traffic was measured nevertheless
+        for modes in [vec![(f.pk, DirectMode::OnDemand)], vec![]] {
+            f.on_demand.set_modes([(f.pk, DirectMode::Never)]);
+            f.on_demand.set_modes(modes);
+            assert!(f.wanted(false) && f.wanted(true));
+        }
+    }
+
+    #[test]
+    fn mode_counts_for_unknown_peers() {
+        let f = Fixture::new(500, 100, 60);
+        let other = SecretKey::r#gen().public();
+        f.on_demand.set_modes([(other, DirectMode::Always)]);
+        assert!(f.on_demand.is_direct_wanted(&other, false));
+        assert!(!f.wanted(false));
     }
 
     #[test]

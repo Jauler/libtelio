@@ -32,6 +32,20 @@ pub struct PeerBase {
     pub nickname: Option<Hidden<String>>,
 }
 
+/// When a peer is connected directly instead of through the relay. Only has an effect together with
+/// the feature `direct.on_demand`, otherwise all peers are connected directly if possible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectMode {
+    /// While there is enough traffic
+    #[default]
+    OnDemand,
+    /// Whenever possible
+    Always,
+    /// Not even when the peer asks for it
+    Never,
+}
+
 /// Description of a peer
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -63,6 +77,9 @@ pub struct Peer {
     /// its own meshnet addresses. Any number of peers can have subnets routed at the
     /// same time, independently of the exit node.
     pub routed_subnets: Vec<IpNet>,
+    #[serde(default)]
+    /// When the peer is connected directly
+    pub direct_mode: DirectMode,
 }
 
 /// Representation of DNS configuration
@@ -371,7 +388,8 @@ mod tests {
                   "allow_peer_traffic_routing": true,
                   "allow_multicast": true,
                   "peer_allows_multicast": true,
-                  "routed_subnets": ["192.168.71.0/24"]
+                  "routed_subnets": ["192.168.71.0/24"],
+                  "direct_mode": "always"
                 },
                 {},
                 {
@@ -484,6 +502,7 @@ mod tests {
                     allow_multicast: true,
                     peer_allows_multicast: true,
                     routed_subnets: vec!["192.168.71.0/24".parse().unwrap()],
+                    direct_mode: DirectMode::Always,
                 },
                 Peer {
                     base: PeerBase {
@@ -503,6 +522,7 @@ mod tests {
                     allow_multicast: true,
                     peer_allows_multicast: false,
                     routed_subnets: vec![],
+                    direct_mode: DirectMode::OnDemand,
                 },
             ]),
             derp_servers: Some(vec![Server {
