@@ -383,6 +383,7 @@ impl<Wg: WireGuard, E: Backoff + 'static> EndpointProvider for StunEndpointProvi
     async fn unpause(&self) {
         let _ = task_exec!(&self.task, async move |s| {
             if s.stun_state == StunState::Paused {
+                s.read_queued_packets().await;
                 s.exponential_backoff.reset();
                 s.transition_to_wait_for_wg();
                 s.try_transition_to_searching_for_server().await;
@@ -509,6 +510,9 @@ impl<Wg: WireGuard, E: Backoff> State<Wg, E> {
     async fn reconnect(&mut self) {
         match self.stun_state {
             StunState::BackingOff | StunState::Paused => {
+                if self.stun_state == StunState::Paused {
+                    self.read_queued_packets().await;
+                }
                 self.transition_to_wait_for_wg();
                 self.exponential_backoff.reset();
                 self.try_transition_to_searching_for_server().await;
@@ -632,6 +636,30 @@ impl<Wg: WireGuard, E: Backoff> State<Wg, E> {
             SocketAddrV4::new(server_ip, server.stun_plaintext_port),
         )
         .map(Some)
+    }
+
+    /// Reads all packets that came during a pause, when nobody reads the socket. The next pause can
+    /// follow within milliseconds, so new pongs would otherwise stay behind the old ones, which
+    /// `PingPongHandler` ignores.
+    async fn read_queued_packets(&mut self) {
+        let mut buf = vec![0u8; MAX_PACKET_SIZE];
+        let mut count = 0;
+        // Never waits for space in the channel: its reader may be waiting for this task. The
+        // normal loop reads what is left.
+        while self.pong_event.as_ref().is_none_or(|p| p.capacity() > 0) {
+            let Some(Ok((size, src_addr))) = self
+                .sockets
+                .as_ref()
+                .map(|s| s.ext_socket.try_recv_from(&mut buf))
+            else {
+                break;
+            };
+            count += 1;
+            let _ = self
+                .handle_rx(buf.get(..size).unwrap_or_default(), &src_addr)
+                .await;
+        }
+        telio_log_debug!("Read {count} packets that came while STUN was paused");
     }
 
     async fn handle_rx(&mut self, payload: &[u8], src_addr: &SocketAddr) -> Result<(), Error> {
@@ -1629,6 +1657,84 @@ mod tests {
         assert_eq!(pong.msg.get_session(), session_id);
         assert_eq!(pong.addr, ping_addr);
 
+        env.stun_provider.stop().await;
+    }
+
+    /// Pings from the provider, and answers as the peer
+    async fn ping_and_answer(env: &Env, session_id: Session, remote_sk: &SecretKey) {
+        let ping_sock = &env.peers[0].ping_sock;
+        env.stun_provider
+            .send_ping(
+                ping_sock.local_addr().unwrap(),
+                session_id,
+                remote_sk.public(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; MAX_PACKET_SIZE];
+        let (len, addr) = await_timeout!(ping_sock.recv_from(&mut buf)).unwrap();
+        let (ping, _) = PingerMsg::decode_and_decrypt(&buf[..len], |_, b| {
+            Ok(decrypt_request(b, remote_sk, |_| true)
+                .map(|(buf, pk)| (buf, Some(pk)))
+                .unwrap())
+        })
+        .unwrap();
+        let pong = ping
+            .pong(
+                ping.get_wg_port(),
+                &addr.ip(),
+                telio_model::features::EndpointProvider::Stun,
+            )
+            .unwrap()
+            .encode_and_encrypt(|b: &[u8]| {
+                Ok(
+                    encrypt_response(b, &mut rand::rng(), remote_sk, &env.local_sk.public())
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        ping_sock.send_to(&pong, addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_pongs_are_found_behind_old_ones_after_a_pause() {
+        const OLD: Session = 1;
+        const NEW: Session = 2;
+        let mut env = prepare_test_env(None, false).await;
+        env.configure_env().await;
+        let _ = task_exec!(&env.stun_provider.task, async move |s| {
+            s.is_battery_optimization_on = true;
+            Ok(())
+        })
+        .await;
+        let remote_sk = SecretKey::r#gen();
+        env.ping_pong_handler
+            .lock()
+            .await
+            .configure(hashmap! { OLD => remote_sk.public(), NEW => remote_sk.public() });
+
+        env.stun_provider.pause().await;
+        for _ in 0..100 {
+            ping_and_answer(&env, OLD, &remote_sk).await;
+        }
+        time::pause();
+        time::advance(Duration::from_secs(60)).await;
+        time::resume();
+        for _ in 0..10 {
+            ping_and_answer(&env, NEW, &remote_sk).await;
+        }
+        // Lets the runtime see that the socket has packets
+        sleep(Duration::from_millis(50)).await;
+        assert!(env.pong_event.try_recv().is_err());
+
+        env.stun_provider.unpause().await;
+        env.stun_provider.pause().await;
+
+        let mut sessions = vec![];
+        while let Ok(pong) = env.pong_event.try_recv() {
+            sessions.push(pong.msg.get_session());
+        }
+        assert_eq!(sessions, vec![NEW; 10]);
         env.stun_provider.stop().await;
     }
 

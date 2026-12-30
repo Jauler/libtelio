@@ -32,7 +32,8 @@ use telio_utils::{
 use tokio::sync::Mutex;
 use tokio::time::Interval;
 
-const CPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a check waits for an answer. Older pongs are ignored
+pub(crate) const CPC_TIMEOUT: Duration = Duration::from_secs(10);
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SESSION_CANDIDATES: usize = 512;
 

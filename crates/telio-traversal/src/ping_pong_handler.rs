@@ -3,7 +3,7 @@ use rand::rngs::StdRng;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use telio_crypto::{
     PublicKey, SecretKey,
@@ -14,10 +14,10 @@ use telio_proto::{
     CodecError, PacketRelayed, PacketTypeRelayed, PingerMsg, Session, Timestamp, WGPort,
 };
 use telio_task::io::chan;
-use telio_utils::{telio_log_debug, telio_log_warn};
+use telio_utils::{Instant, telio_log_debug, telio_log_warn};
 use tokio::{net::UdpSocket, sync::Mutex};
 
-use crate::endpoint_providers::PongEvent;
+use crate::{connectivity_check::cross_ping_check::CPC_TIMEOUT, endpoint_providers::PongEvent};
 
 /// PingPongHandler will send and receive encrypted Pinger and Ponger messages.
 ///
@@ -29,6 +29,9 @@ pub struct PingPongHandler {
     known_keys: HashSet<PublicKey>,
     known_sessions: HashMap<Session, PublicKey>,
     rng: Mutex<StdRng>,
+    /// Timestamps of pings count from here. Peers only copy them into their pongs, so the clocks
+    /// of two nodes are never compared.
+    started: Instant,
 }
 
 impl PingPongHandler {
@@ -39,6 +42,7 @@ impl PingPongHandler {
             known_keys: Default::default(),
             known_sessions: Default::default(),
             rng: Mutex::new(rand::make_rng()),
+            started: Instant::now(),
         }
     }
 
@@ -46,6 +50,11 @@ impl PingPongHandler {
     pub fn configure(&mut self, known_sessions: HashMap<Session, PublicKey>) {
         self.known_keys = known_sessions.values().copied().collect();
         self.known_sessions = known_sessions;
+    }
+
+    /// Microseconds since the start, including time suspended
+    fn timestamp(&self) -> Timestamp {
+        self.started.elapsed().as_micros() as Timestamp
     }
 
     /// Send a encrypted Pinger message via `udp_socket` to `addr`.
@@ -57,13 +66,8 @@ impl PingPongHandler {
         session_id: Session,
         public_key: &PublicKey,
     ) -> Result<(), Error> {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
         telio_log_debug!("Sending ping to {:?}", addr);
-        let ping = PingerMsg::ping(wg_port, session_id, ts);
+        let ping = PingerMsg::ping(wg_port, session_id, self.timestamp());
         let mut rng = self.rng.lock().await;
 
         let encrypt_transform = |b: &[u8]| {
@@ -129,15 +133,29 @@ impl PingPongHandler {
                                 .map_err(|e| CodecError::DecryptionFailed(e.to_string()))
                         };
                         let msg = packet.decrypt(decrypt_transform)?;
-                        telio_log_debug!("Received pong from {:?}, notifying", addr);
-                        let ts = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_micros() as Timestamp;
+                        // A pong can wait in the socket while its provider is paused, or while the
+                        // system sleeps. By then the peer may have left that address.
+                        let rtt = self
+                            .timestamp()
+                            .checked_sub(msg.get_start_timestamp())
+                            .map(Duration::from_micros);
+                        let Some(rtt) = rtt.filter(|rtt| *rtt <= CPC_TIMEOUT) else {
+                            telio_log_debug!(
+                                "Ignoring pong from {:?}, its ping is too old: {:?}",
+                                addr,
+                                rtt
+                            );
+                            return Ok(());
+                        };
+                        telio_log_debug!(
+                            "Received pong from {:?} after {:?}, notifying",
+                            addr,
+                            rtt
+                        );
                         pong_publisher
                             .send(PongEvent {
                                 addr: *addr,
-                                rtt: Duration::from_millis(ts - msg.get_start_timestamp()),
+                                rtt,
                                 msg,
                             })
                             .await?;
@@ -160,5 +178,76 @@ impl PingPongHandler {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maplit::hashmap;
+    use std::net::Ipv4Addr;
+    use telio_task::io::Chan;
+    use tokio::time;
+
+    /// Whether a pong is passed on that comes `age` after its ping
+    async fn is_pong_accepted(age: Duration) -> bool {
+        let (local_sk, remote_sk) = (SecretKey::r#gen(), SecretKey::r#gen());
+        let (local_pk, remote_pk) = (local_sk.public(), remote_sk.public());
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut handler = PingPongHandler::new(local_sk);
+        handler.configure(hashmap! { 1 => remote_pk });
+
+        // The socket sends to itself, and the test answers as the peer
+        handler
+            .send_ping(addr, WGPort(1), &socket, 1, &remote_pk)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1500];
+        let len = socket.recv(&mut buf).await.unwrap();
+        let (ping, _) = PingerMsg::decode_and_decrypt(&buf[..len], |_, b| {
+            Ok(decrypt_request(b, &remote_sk, |_| true)
+                .map(|(buf, pk)| (buf, Some(pk)))
+                .unwrap())
+        })
+        .unwrap();
+        let pong = ping
+            .pong(WGPort(2), &addr.ip(), EndpointProvider::Local)
+            .unwrap()
+            .encode_and_encrypt(|b: &[u8]| {
+                Ok(encrypt_response(b, &mut rand::rng(), &remote_sk, &local_pk).unwrap())
+            })
+            .unwrap();
+
+        time::pause();
+        time::advance(age).await;
+        let mut events = Chan::<PongEvent>::default();
+        handler
+            .handle_rx_packet(
+                &pong,
+                &addr,
+                WGPort(1),
+                &socket,
+                &Some(events.tx),
+                EndpointProvider::Local,
+            )
+            .await
+            .unwrap();
+        events.rx.try_recv().is_ok()
+    }
+
+    #[tokio::test]
+    async fn pong_is_accepted_while_the_check_still_waits_for_it() {
+        assert!(is_pong_accepted(Duration::ZERO).await);
+    }
+
+    #[tokio::test]
+    async fn pong_waiting_for_the_next_consolidation_is_accepted() {
+        assert!(is_pong_accepted(CPC_TIMEOUT - Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn old_pong_is_ignored() {
+        assert!(!is_pong_accepted(CPC_TIMEOUT + Duration::from_secs(1)).await);
     }
 }
