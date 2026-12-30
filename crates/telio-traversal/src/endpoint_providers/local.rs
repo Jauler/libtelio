@@ -6,7 +6,7 @@ use super::{
 };
 use async_trait::async_trait;
 use futures::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use telio_crypto::PublicKey;
@@ -84,6 +84,20 @@ impl<T: WireGuard, G: GetIfAddrs> EndpointProvider for LocalInterfacesEndpointPr
     ) -> Result<(), Error> {
         task_exec!(&self.task, async move |s| {
             Ok(s.send_ping(addr, session_id, &public_key).await)
+        })
+        .await?
+    }
+
+    async fn send_ping_from(
+        &self,
+        source: IpAddr,
+        addr: SocketAddr,
+        session_id: Session,
+        public_key: PublicKey,
+    ) -> Result<(), Error> {
+        task_exec!(&self.task, async move |s| {
+            Ok(s.send_ping_from(source, addr, session_id, &public_key)
+                .await)
         })
         .await?
     }
@@ -214,6 +228,30 @@ impl<T: WireGuard, G: GetIfAddrs> State<T, G> {
             .await
     }
 
+    async fn send_ping_from(
+        &self,
+        source: IpAddr,
+        addr: SocketAddr,
+        session_id: Session,
+        public_key: &PublicKey,
+    ) -> Result<(), Error> {
+        let interfaces = self.get_if_addr.get()?;
+        let interface = interfaces.iter().find(|i| i.ip() == source);
+        let interface =
+            interface.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))?;
+        telio_log_debug!(
+            "Sending ping to {:?} from {:?} on {}",
+            addr,
+            source,
+            interface.name
+        );
+        let wg_port = WGPort(self.get_wg_port().await?);
+        let handler = self.ping_pong_handler.lock().await;
+        let ping = handler.encode_ping(wg_port, session_id, public_key).await?;
+        send_from(&self.udp_socket, &ping, addr, source, interface.index).await?;
+        Ok(())
+    }
+
     async fn handle_rx_packet(&self, encrypted_buf: &[u8], addr: &SocketAddr) -> Result<(), Error> {
         let wg_port = WGPort(self.get_wg_port().await?);
         self.ping_pong_handler
@@ -265,6 +303,58 @@ impl<T: WireGuard, G: GetIfAddrs> Runtime for State<T, G> {
         }
         Ok(())
     }
+}
+
+/// Sends from this address and over this interface. The socket is bound to all addresses, so
+/// otherwise the system picks one by the destination, and every ping would test the same path.
+/// The address alone isn't enough, as NAT can replace it on another interface (Docker does).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn send_from(
+    socket: &UdpSocket,
+    packet: &[u8],
+    addr: SocketAddr,
+    source: IpAddr,
+    interface: Option<u32>,
+) -> std::io::Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, sendmsg};
+    use std::os::fd::AsRawFd;
+
+    let (SocketAddr::V4(addr), IpAddr::V4(source)) = (addr, source) else {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    };
+    let info = nix::libc::in_pktinfo {
+        // 0 lets the system choose
+        ipi_ifindex: interface.unwrap_or_default().try_into().unwrap_or_default(),
+        ipi_spec_dst: nix::libc::in_addr {
+            s_addr: u32::from(source).to_be(),
+        },
+        ipi_addr: nix::libc::in_addr { s_addr: 0 },
+    };
+    let send = || {
+        sendmsg(
+            socket.as_raw_fd(),
+            &[std::io::IoSlice::new(packet)],
+            &[ControlMessage::Ipv4PacketInfo(&info)],
+            MsgFlags::empty(),
+            Some(&SockaddrIn::from(addr)),
+        )
+        .map_err(std::io::Error::from)
+    };
+    socket.async_io(tokio::io::Interest::WRITABLE, send).await?;
+    Ok(())
+}
+
+/// Not implemented here, so the system picks the address
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn send_from(
+    socket: &UdpSocket,
+    packet: &[u8],
+    addr: SocketAddr,
+    _: IpAddr,
+    _: Option<u32>,
+) -> std::io::Result<()> {
+    socket.send_to(packet, addr).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -546,6 +636,62 @@ mod tests {
         assert!(pong.addr == peer_addr);
 
         local_provider.stop().await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn pings_come_from_the_address_they_test() {
+        // Linux has all of 127.0.0.0/8 on its loopback interface
+        let tested = Ipv4Addr::new(127, 0, 0, 2);
+        let loopback = nix::net::if_::if_nametoindex("lo").unwrap();
+        let mut wg_mock = MockWireGuard::new();
+        wg_mock.expect_get_interface().returning(|| {
+            Ok(Interface {
+                listen_port: Some(12345),
+                ..Default::default()
+            })
+        });
+        let mut get_if_addrs_mock = MockGetIfAddrs::new();
+        get_if_addrs_mock.expect_get().returning(move || {
+            let mut interfaces = generate_fake_local_interface(1)?;
+            interfaces[0].addr = if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: tested,
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+                prefixlen: 8,
+                broadcast: None,
+            });
+            interfaces[0].index = Some(loopback);
+            Ok(interfaces)
+        });
+        let (mut state, _, _) = prepare_state_test(wg_mock, get_if_addrs_mock).await;
+        let pool = SocketPool::new(
+            NativeProtector::new(
+                #[cfg(target_os = "macos")]
+                false,
+            )
+            .unwrap(),
+        );
+        state.udp_socket = pool
+            .new_external_udp((Ipv4Addr::UNSPECIFIED, 0), None)
+            .await
+            .unwrap();
+        let (peer, peer_addr) = create_localhost_socket(&pool).await;
+        let key = SecretKey::r#gen().public();
+        let mut buf = [0u8; MAX_PACKET_SIZE];
+
+        let ping = state.send_ping_from(tested.into(), peer_addr, 1, &key);
+        ping.await.unwrap();
+        let (_, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from.ip(), IpAddr::from(tested));
+
+        state.send_ping(peer_addr, 1, &key).await.unwrap();
+        let (_, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+
+        // An address that is gone isn't replaced by another one
+        let gone = Ipv4Addr::new(127, 0, 0, 3).into();
+        let ping = state.send_ping_from(gone, peer_addr, 1, &key).await;
+        assert!(matches!(ping, Err(Error::IOError(_))));
     }
 
     #[tokio::test]

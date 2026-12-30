@@ -5,6 +5,7 @@ pub mod upnp;
 use async_trait::async_trait;
 use enum_map::Enum;
 use ipnet::PrefixLenError;
+use std::net::IpAddr;
 use std::time::Duration;
 use telio_crypto::{PublicKey, encryption};
 use telio_utils::exponential_backoff;
@@ -136,6 +137,18 @@ pub trait EndpointProvider: Sync + Send + 'static {
         session_id: Session,
         public_key: PublicKey,
     ) -> Result<(), Error>;
+
+    /// Ping from one of our own addresses and over its interface, to find out whether the peer
+    /// can reach that one. Only the provider of local addresses can do that, others skip it.
+    async fn send_ping_from(
+        &self,
+        _source: IpAddr,
+        _addr: SocketAddr,
+        _session_id: Session,
+        _public_key: PublicKey,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
 
     async fn get_current_endpoints(&self) -> Option<Vec<EndpointCandidate>>;
 

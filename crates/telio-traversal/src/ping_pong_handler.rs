@@ -67,6 +67,18 @@ impl PingPongHandler {
         public_key: &PublicKey,
     ) -> Result<(), Error> {
         telio_log_debug!("Sending ping to {:?}", addr);
+        let buf = self.encode_ping(wg_port, session_id, public_key).await?;
+        udp_socket.send_to(&buf, addr).await?;
+        Ok(())
+    }
+
+    /// An encrypted Pinger message
+    pub async fn encode_ping(
+        &self,
+        wg_port: WGPort,
+        session_id: Session,
+        public_key: &PublicKey,
+    ) -> Result<Vec<u8>, Error> {
         let ping = PingerMsg::ping(wg_port, session_id, self.timestamp());
         let mut rng = self.rng.lock().await;
 
@@ -75,10 +87,7 @@ impl PingPongHandler {
                 .map_err(|e| CodecError::EncryptionFailed(e.to_string()))
         };
 
-        let buf = ping.encode_and_encrypt(encrypt_transform)?;
-        udp_socket.send_to(&buf, addr).await?;
-
-        Ok(())
+        Ok(ping.encode_and_encrypt(encrypt_transform)?)
     }
 
     /// Handle incomming message of type Pinger or Ponger.
@@ -160,7 +169,8 @@ impl PingPongHandler {
                             })
                             .await?;
                     } else {
-                        telio_log_warn!(
+                        // Such as those of the pings after a CallMeMaybe request
+                        telio_log_debug!(
                             "Received pong for unknown session: {}",
                             packet.get_session()
                         );

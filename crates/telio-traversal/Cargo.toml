@@ -38,6 +38,9 @@ telio-utils.workspace = true
 telio-wg.workspace = true
 telio-pinger.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 env_logger.workspace = true
 maplit.workspace = true

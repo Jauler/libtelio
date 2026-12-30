@@ -5102,6 +5102,7 @@ dependencies = [
  "maplit",
  "mockall",
  "neptun",
+ "nix",
  "ntest",
  "parking_lot",
  "pnet_packet",

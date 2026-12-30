@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use enum_map::EnumMap;
 use futures::Future;
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{
@@ -515,19 +516,24 @@ impl<E: Backoff> State<E> {
             Ok(CallMeMaybeType::INITIATOR) => {
                 // First send UDP pings to all of the received endpoints via endpoint providers
                 let endpoints = message.get_addrs();
-                let (_, local_session_id) = self
+                if !self
                     .endpoint_connectivity_check_state
-                    .iter()
-                    .map(|(k, v)| (v.public_key, *k))
-                    .find(|(pk, _)| *pk == public_key)
-                    .ok_or(Error::UnexpectedPeer(public_key))?;
+                    .values()
+                    .any(|v| v.public_key == public_key)
+                {
+                    return Err(Error::UnexpectedPeer(public_key));
+                }
+                // They only open the way for the pings of the peer. With one of our sessions, a
+                // pong would confirm an address of ours that wasn't tested.
+                let no_session = rand::random::<Session>();
 
                 for endpoint in endpoints {
                     Self::send_ping_via_all_endpoint_providers(
                         &self.endpoint_providers,
                         endpoint,
-                        local_session_id,
+                        no_session,
                         public_key,
+                        None,
                     )
                     .await?;
                 }
@@ -588,12 +594,13 @@ impl<E: Backoff> State<E> {
     }
 
     // Ping other node via all endpoint providers. Single Endpoint provider failure should not
-    // prevent others from attempting the ping.
+    // prevent others from attempting the ping. With a `source`, only from that address of ours.
     async fn send_ping_via_all_endpoint_providers(
         ep_providers: &Vec<Arc<dyn EndpointProvider>>,
         target: SocketAddr,
         session_id: Session,
         public_key: PublicKey,
+        source: Option<IpAddr>,
     ) -> Result<(), Error> {
         for ep in ep_providers {
             telio_log_trace!(
@@ -602,7 +609,14 @@ impl<E: Backoff> State<E> {
                 target,
                 ep.name()
             );
-            if let Err(e) = ep.send_ping(target, session_id, public_key).await {
+            let sent = match source {
+                Some(source) => {
+                    ep.send_ping_from(source, target, session_id, public_key)
+                        .await
+                }
+                None => ep.send_ping(target, session_id, public_key).await,
+            };
+            if let Err(e) = sent {
                 telio_log_warn!(
                     "Endpoint provider {:?} failed to ping via {:?}, error: {:?}. Will retry later ...",
                     ep.name(),
@@ -829,12 +843,16 @@ impl<E: Backoff> EndpointConnectivityCheckState<E> {
                     message
                 );
 
+                // The addresses behind the others aren't on any of our interfaces
+                let source = (self.provider_type == ApiEndpointProvider::Local)
+                    .then(|| self.local_endpoint_candidate.udp.ip());
                 for addr in message.get_addrs() {
                     State::<E>::send_ping_via_all_endpoint_providers(
                         &ep_providers,
                         addr,
                         session_id,
                         public_key,
+                        source,
                     )
                     .await?;
                 }
@@ -1093,10 +1111,19 @@ mod tests {
     fn prepare_checker_test_with_gate(
         upgrade_gate: Option<Arc<dyn UpgradeGate>>,
     ) -> Result<(CrossPingCheck, TestChannels), Error> {
-        let mut endpoint_provider_mock = MockEndpointProvider::new();
+        prepare_checker_test_with(MockEndpointProvider::new(), upgrade_gate)
+    }
+
+    fn prepare_checker_test_with(
+        mut endpoint_provider_mock: MockEndpointProvider,
+        upgrade_gate: Option<Arc<dyn UpgradeGate>>,
+    ) -> Result<(CrossPingCheck, TestChannels), Error> {
         endpoint_provider_mock
             .expect_send_ping()
             .returning(|_, _, _| Ok(()));
+        endpoint_provider_mock
+            .expect_send_ping_from()
+            .returning(|_, _, _, _| Ok(()));
         endpoint_provider_mock
             .expect_handle_endpoint_gone_notification()
             .returning(|| ());
@@ -1373,6 +1400,78 @@ mod tests {
             .unwrap();
 
         assert_eq!(endpoint_connectivity_check_state.state, EndpointState::Ping);
+    }
+
+    #[tokio::test]
+    async fn a_local_address_is_only_tested_with_pings_from_it() {
+        let ours = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 79, 1, 3)), 8080);
+        let theirs = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 8080);
+        let mut provider = MockEndpointProvider::new();
+        provider.expect_name().return_const("mock");
+        provider.expect_send_ping().never();
+        provider
+            .expect_send_ping_from()
+            .with(eq(ours.ip()), eq(theirs), eq(1), eq(PublicKey::default()))
+            .times(1)
+            .returning(|_, _, _, _| Ok(()));
+        let mut session = prepare_test_session_in_state(
+            EndpointStateMachine::new(EndpointState::EndpointGathering),
+            ours,
+            Arc::new(MockTimeSinceLastRxProvider::new()),
+        );
+        session.provider_type = ApiEndpointProvider::Local;
+
+        let answer = CallMeMaybeMsg::new(false, [theirs].into_iter(), 1);
+        session
+            .handle_call_me_maybe_response_rxed_event(
+                1,
+                (PublicKey::default(), answer),
+                vec![Arc::new(provider)],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pings_for_the_peers_check_confirm_no_address_of_ours() {
+        let (used, pinged) = std::sync::mpsc::channel();
+        let mut provider = MockEndpointProvider::new();
+        provider.expect_name().return_const("mock");
+        provider
+            .expect_send_ping()
+            .times(1)
+            .returning(move |_, session, _| {
+                used.send(session).unwrap();
+                Ok(())
+            });
+        let (checker, mut channels) = prepare_checker_test_with(provider, None).unwrap();
+        let key = PublicKey(*b"ABBBBBBBBBBBBBBBBBBBAAAAAAAAAAAA");
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
+        let mut peer = Peer::default();
+        peer.base.public_key = key;
+        checker
+            .configure(Some(Config {
+                this: PeerBase::default(),
+                peers: Some(vec![peer]),
+                derp_servers: None,
+                dns: None,
+            }))
+            .await
+            .unwrap();
+        let candidate = EndpointCandidate {
+            wg: endpoint,
+            udp: endpoint,
+        };
+        let candidates = (EndpointProviderType::LocalInterfaces, vec![candidate]);
+        let changes = &channels.endpoint_change_subscriber;
+        changes.send(candidates).await.unwrap();
+        let (_, ours) = channels.intercoms.rx.recv().await.unwrap();
+
+        let request = CallMeMaybeMsg::new(true, [endpoint].into_iter(), 77);
+        channels.intercoms.tx.send((key, request)).await.unwrap();
+        let (_, answer) = channels.intercoms.rx.recv().await.unwrap();
+        assert_eq!(answer.get_session(), 77);
+        assert_ne!(pinged.recv().unwrap(), ours.get_session());
     }
 
     #[tokio::test]
