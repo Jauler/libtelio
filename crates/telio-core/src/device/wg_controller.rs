@@ -1320,8 +1320,11 @@ fn peer_state(
     requested_state: &RequestedState,
 ) -> PeerState {
     // Define some useful constants
+    // Kernel WireGuard reports 0 when there are no keepalives. Taken as a period, every peer would
+    // always be disconnected, and never upgraded to a direct connection.
     let keepalive_period = peer
         .and_then(|p| p.persistent_keepalive_interval)
+        .filter(|secs| *secs != 0)
         .unwrap_or(requested_state.keepalive_periods.direct);
     let peer_connectivity_timeout = Duration::from_secs((keepalive_period * 3) as u64);
     let peer_upgrade_window = Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW);
@@ -3255,11 +3258,19 @@ mod tests {
 
     /// A peer with recent rx, which is connected through `endpoint` since long ago
     fn on_demand_fixture(endpoint: SocketAddr) -> (Fixture, PublicKey, Vec<IpAddr>) {
+        on_demand_fixture_with(endpoint, None)
+    }
+
+    /// `relayed_keepalive` is `None` or `Some(0)` when off, depending on the adapter
+    fn on_demand_fixture_with(
+        endpoint: SocketAddr,
+        relayed_keepalive: Option<u32>,
+    ) -> (Fixture, PublicKey, Vec<IpAddr>) {
         let mut f = Fixture::new();
         let pub_key = SecretKey::gen().public();
         let ips = vec![IpAddr::from([1, 2, 3, 4])];
 
-        f.requested_state.keepalive_periods.proxying = None;
+        f.requested_state.keepalive_periods.proxying = relayed_keepalive;
         f.requested_state.keepalive_periods.direct = ON_DEMAND_KEEPALIVE;
         f.when_requested_meshnet_config(vec![(pub_key, ips.clone())]);
         f.when_proxy_mapping(vec![(pub_key, ON_DEMAND_PROXY_PORT)]);
@@ -3270,8 +3281,11 @@ mod tests {
                 Instant::now() - Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW),
                 UpdateReason::Pull,
             )),
-            persistent_keepalive_interval: (endpoint != ON_DEMAND_PROXY_EP)
-                .then_some(ON_DEMAND_KEEPALIVE),
+            persistent_keepalive_interval: if endpoint == ON_DEMAND_PROXY_EP {
+                relayed_keepalive
+            } else {
+                Some(ON_DEMAND_KEEPALIVE)
+            },
             allowed_ips: ips.iter().map(|ip| (*ip).into()).collect(),
             ip_addresses: ips.clone(),
             time_since_last_rx: Some(Duration::from_secs(5)),
@@ -3382,37 +3396,39 @@ mod tests {
 
     #[tokio::test]
     async fn busy_relayed_peer_is_upgraded() {
-        let (mut f, pub_key, ips) = on_demand_fixture(ON_DEMAND_PROXY_EP);
-        f.when_on_demand(pub_key, 5000, 0);
-        let session = when_on_demand_endpoint_is_validated(&mut f, pub_key);
-        f.when_upgrade_requests(vec![]);
-        f.stun_ep_provider
-            .as_mut()
-            .unwrap()
-            .expect_unpause()
-            .once()
-            .returning(|| ());
+        for keepalive_off in [None, Some(0)] {
+            let (mut f, pub_key, ips) = on_demand_fixture_with(ON_DEMAND_PROXY_EP, keepalive_off);
+            f.when_on_demand(pub_key, 5000, 0);
+            let session = when_on_demand_endpoint_is_validated(&mut f, pub_key);
+            f.when_upgrade_requests(vec![]);
+            f.stun_ep_provider
+                .as_mut()
+                .unwrap()
+                .expect_unpause()
+                .once()
+                .returning(|| ());
 
-        f.then_add_peer(vec![(
-            pub_key,
-            ON_DEMAND_DIRECT_EP,
-            Some(ON_DEMAND_KEEPALIVE),
-            ips.iter().map(|ip| (*ip).into()).collect(),
-            ips.clone(),
-        )]);
-        f.then_request_upgrade(vec![(
-            pub_key,
-            ON_DEMAND_DIRECT_EP,
-            SocketAddr::from(([192, 168, 0, 2], 15)),
-            session,
-        )]);
-        f.then_proxy_mute(vec![(
-            pub_key,
-            Some(Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW)),
-        )]);
-        f.then_keeper_add_node(vec![(pub_key, ips[0], None, ON_DEMAND_KEEPALIVE)]);
+            f.then_add_peer(vec![(
+                pub_key,
+                ON_DEMAND_DIRECT_EP,
+                Some(ON_DEMAND_KEEPALIVE),
+                ips.iter().map(|ip| (*ip).into()).collect(),
+                ips.clone(),
+            )]);
+            f.then_request_upgrade(vec![(
+                pub_key,
+                ON_DEMAND_DIRECT_EP,
+                SocketAddr::from(([192, 168, 0, 2], 15)),
+                session,
+            )]);
+            f.then_proxy_mute(vec![(
+                pub_key,
+                Some(Duration::from_secs(DEFAULT_PEER_UPGRADE_WINDOW)),
+            )]);
+            f.then_keeper_add_node(vec![(pub_key, ips[0], None, ON_DEMAND_KEEPALIVE)]);
 
-        f.consolidate_peers().await;
+            f.consolidate_peers().await;
+        }
     }
 
     #[tokio::test]
