@@ -1013,7 +1013,8 @@ dictionary FeatureEndpointProvidersOptimization {
 /// Configure derp behaviour
 dictionary FeatureDerp {
     /// Idle time in seconds before a TCP keepalive is sent. Requested from the derp server for its
-    /// side and set on our side of the connection [default 15s for the server, 25s for us]
+    /// side and set on our side of the connection. 0 turns it off on our side, for example when
+    /// `ping_interval` is used instead [default 15s for the server, 25s for us]
     u32? tcp_keepalive;
     /// Derp will send empty messages after this many seconds of not sending/receiving any data [default 60s]
     u32? derp_keepalive;
@@ -1024,6 +1025,9 @@ dictionary FeatureDerp {
     boolean? enable_polling;
     /// Use Mozilla's root certificates instead of OS ones [default false]
     boolean use_built_in_root_certificates;
+    /// Ping the server when it was silent for this many seconds, and connect again when it doesn't
+    /// answer. Unlike TCP keepalives it's due right after the device was suspended [default off]
+    u32? ping_interval;
 };
 
 /// Next layer protocol for IP packet

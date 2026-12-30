@@ -376,7 +376,8 @@ pub struct FeatureEndpointProvidersOptimization {
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct FeatureDerp {
     /// Idle time in seconds before a TCP keepalive is sent. Requested from the derp server for its
-    /// side and set on our side of the connection [default 15s for the server, 25s for us]
+    /// side and set on our side of the connection. 0 turns it off on our side, for example when
+    /// `ping_interval` is used instead [default 15s for the server, 25s for us]
     pub tcp_keepalive: Option<u32>,
     /// Derp will send empty messages after this many seconds of not sending/receiving any data [default 60s]
     pub derp_keepalive: Option<u32>,
@@ -389,6 +390,10 @@ pub struct FeatureDerp {
     /// Use Mozilla's root certificates instead of OS ones [default false]
     #[serde(default)]
     pub use_built_in_root_certificates: bool,
+    /// Ping the server when it was silent for this many seconds, and connect again when it doesn't
+    /// answer. Unlike TCP keepalives it's due right after the device was suspended [default off]
+    #[serde(default)]
+    pub ping_interval: Option<u32>,
 }
 
 /// Whether to validate keys
@@ -776,7 +781,8 @@ mod tests {
                 "derp_keepalive": 14,
                 "poll_keepalive": true,
                 "enable_polling": true,
-                "use_built_in_root_certificates": true
+                "use_built_in_root_certificates": true,
+                "ping_interval": 15
             },
             "validate_keys": false,
             "ipv6": true,
@@ -883,6 +889,7 @@ mod tests {
                         poll_keepalive: Some(true),
                         enable_polling: Some(true),
                         use_built_in_root_certificates: true,
+                        ping_interval: Some(15),
                     }),
                     validate_keys: FeatureValidateKeys(false),
                     ipv6: true,

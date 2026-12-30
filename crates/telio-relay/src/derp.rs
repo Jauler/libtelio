@@ -8,6 +8,7 @@
 //! until first connection is made. For other configuration values, see `Config` description
 
 pub mod http;
+pub mod ping;
 pub mod proto;
 
 use async_trait::async_trait;
@@ -36,7 +37,7 @@ use telio_utils::{
     telio_log_warn,
 };
 use tokio::sync::mpsc::OwnedPermit;
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::task::JoinHandle;
 
 use crypto_box::aead::{
     generic_array::{typenum::Unsigned, GenericArray},
@@ -47,7 +48,7 @@ use telio_crypto::chachabox::ChaChaBox;
 use rand::rngs::StdRng;
 use smart_default::SmartDefault;
 
-use self::{http::connect_http_and_start, http::DerpConnection};
+use self::{http::connect_http_and_start, http::DerpConnection, ping::suspend_aware_sleep};
 
 pub use self::proto::Error as DerpError;
 
@@ -135,27 +136,34 @@ struct State {
 pub struct DerpKeepaliveConfig {
     /// TCP keepalive period requested from the server for its side of the connection
     tcp_keepalive: u32,
-    /// Idle time before the first TCP keepalive probe on our side of the connection
-    client_tcp_keepalive_idle: Duration,
+    /// Idle time before the first TCP keepalive probe on our side of the connection. `None` turns
+    /// them off.
+    client_tcp_keepalive_idle: Option<Duration>,
     derp_keepalive: u32,
     poll_keepalive: bool,
+    /// How long the server may be silent before we ping it
+    ping_interval: Option<Duration>,
 }
 
 impl From<&Option<FeatureDerp>> for DerpKeepaliveConfig {
     fn from(derp: &Option<FeatureDerp>) -> Self {
+        // 0 turns it off
+        let seconds = |s: u32| (s > 0).then(|| Duration::from_secs(s.into()));
         let mut tcp_keepalive = proto::DERP_TCP_KEEPALIVE_INTERVAL;
-        let mut client_tcp_keepalive_idle = proto::TCP_KEEPALIVE_IDLE;
+        let mut client_tcp_keepalive_idle = Some(proto::TCP_KEEPALIVE_IDLE);
         let mut derp_keepalive = proto::DERP_KEEPALIVE_INTERVAL;
         let mut poll_keepalive = false;
+        let mut ping_interval = None;
         if let Some(derp) = derp {
             if let Some(tcp_ka) = derp.tcp_keepalive {
                 tcp_keepalive = tcp_ka;
-                client_tcp_keepalive_idle = Duration::from_secs(tcp_ka.into());
+                client_tcp_keepalive_idle = seconds(tcp_ka);
             }
             if let Some(derp_ka) = derp.derp_keepalive {
                 derp_keepalive = derp_ka;
             }
             poll_keepalive = derp.poll_keepalive.unwrap_or_default();
+            ping_interval = derp.ping_interval.and_then(seconds);
         }
 
         DerpKeepaliveConfig {
@@ -163,15 +171,17 @@ impl From<&Option<FeatureDerp>> for DerpKeepaliveConfig {
             client_tcp_keepalive_idle,
             derp_keepalive,
             poll_keepalive,
+            ping_interval,
         }
     }
 }
 
 const DEFAULT_SERVER_KEEPALIVE_CONFIG: DerpKeepaliveConfig = DerpKeepaliveConfig {
     tcp_keepalive: proto::DERP_TCP_KEEPALIVE_INTERVAL,
-    client_tcp_keepalive_idle: proto::TCP_KEEPALIVE_IDLE,
+    client_tcp_keepalive_idle: Some(proto::TCP_KEEPALIVE_IDLE),
     derp_keepalive: proto::DERP_KEEPALIVE_INTERVAL,
     poll_keepalive: false,
+    ping_interval: None,
 };
 
 /// Derp configuration
@@ -241,7 +251,9 @@ impl State {
                             sleep_time
                         );
                         config.servers.reset_server_index();
-                        sleep(Duration::from_secs_f64(sleep_time)).await;
+                        // Not all clients at the same time, after the server was gone
+                        let pause = sleep_time * (0.5 + rand::random::<f64>() / 2f64);
+                        suspend_aware_sleep(Duration::from_secs_f64(pause)).await;
                         sleep_time = (sleep_time * 2f64).min(60f64);
                         continue;
                     }
@@ -858,7 +870,8 @@ mod tests {
             let config = DerpKeepaliveConfig::from(&derp);
             assert_eq!(config, DEFAULT_SERVER_KEEPALIVE_CONFIG);
             assert_eq!(config.tcp_keepalive, 15);
-            assert_eq!(config.client_tcp_keepalive_idle, Duration::from_secs(25));
+            let idle = config.client_tcp_keepalive_idle;
+            assert_eq!(idle, Some(Duration::from_secs(25)));
         }
     }
 
@@ -869,7 +882,25 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(config.tcp_keepalive, 600);
-        assert_eq!(config.client_tcp_keepalive_idle, Duration::from_secs(600));
+        let idle = config.client_tcp_keepalive_idle;
+        assert_eq!(idle, Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn test_zero_turns_keepalives_off() {
+        let config = DerpKeepaliveConfig::from(&Some(FeatureDerp {
+            tcp_keepalive: Some(0),
+            ping_interval: Some(125),
+            ..Default::default()
+        }));
+        assert_eq!(config.client_tcp_keepalive_idle, None);
+        assert_eq!(config.ping_interval, Some(Duration::from_secs(125)));
+
+        let config = DerpKeepaliveConfig::from(&Some(FeatureDerp {
+            ping_interval: Some(0),
+            ..Default::default()
+        }));
+        assert_eq!(config.ping_interval, None);
     }
 
     #[test]

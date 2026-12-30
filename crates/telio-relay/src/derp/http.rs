@@ -1,5 +1,6 @@
 //! Connection to Derp creation and management
 
+use super::ping::watch_server;
 use super::proto::{
     exchange_keys, read_server_info, start_read, start_write, Error, PairAddr, TCP_KEEPALIVE_COUNT,
     TCP_KEEPALIVE_INTERVAL, TCP_USER_TIMEOUT,
@@ -15,7 +16,7 @@ use std::{
 };
 use telio_sockets::{SocketBufSizes, SocketPool, TcpParams};
 use telio_task::io::Chan;
-use telio_utils::{interval_after, telio_log_debug, telio_log_warn};
+use telio_utils::{interval_after, telio_log_debug, telio_log_warn, Instant};
 use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::{Config, DerpKeepaliveConfig};
@@ -26,6 +27,7 @@ use telio_proto::CertLoggingVerifier;
 use tokio::time::Interval;
 use tokio::{
     io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -131,7 +133,7 @@ async fn try_connect(
     let hostport = format!("{hostname}:{port}");
 
     let tcp_keepalive_idle = match derp_version {
-        DerpVersion::V1 => Some(derp_config.server_keepalives.client_tcp_keepalive_idle),
+        DerpVersion::V1 => derp_config.server_keepalives.client_tcp_keepalive_idle,
         DerpVersion::V2 => None,
     };
     let socket = socket_pool.new_external_tcp_v4(Some(build_tcp_parameters(tcp_keepalive_idle)))?;
@@ -229,6 +231,12 @@ async fn connect_and_start<RW: AsyncRead + AsyncWrite + Send + 'static>(
     let sender_direct = conn_side_direct.tx;
     let receiver_direct = conn_side_direct.rx;
 
+    // For pings in both directions
+    let (own_frames_tx, own_frames_rx) = mpsc::channel(1);
+    let (received_tx, last_received) = watch::channel(Instant::now());
+    let ping_interval = server_keepalives.ping_interval;
+    let pings = own_frames_tx.clone();
+
     // TODO (LLT-5871): When we switch to batched Poll Keepalives, we have to move this into the session keeper
     let poll_interval = Duration::from_secs(server_keepalives.derp_keepalive as u64);
     telio_log_debug!("Derp poll interval {:?}", poll_interval);
@@ -237,10 +245,32 @@ async fn connect_and_start<RW: AsyncRead + AsyncWrite + Send + 'static>(
         comms_relayed: comm_side_relayed,
         comms_direct: comm_side_direct,
         join_sender: tokio::spawn(async move {
-            start_read(reader, sender_relayed, sender_direct, addr).await
+            start_read(
+                reader,
+                sender_relayed,
+                sender_direct,
+                own_frames_tx,
+                received_tx,
+                addr,
+            )
+            .await
         }),
         join_receiver: tokio::spawn(async move {
-            start_write(writer, receiver_relayed, receiver_direct, addr).await
+            let write = start_write(
+                writer,
+                receiver_relayed,
+                receiver_direct,
+                own_frames_rx,
+                addr,
+            );
+            let Some(interval) = ping_interval else {
+                return write.await;
+            };
+            // Apart from the writer, which can be stuck when the connection is dead
+            tokio::select! {
+                result = write => result,
+                error = watch_server(interval, last_received, pings) => Err(error),
+            }
         }),
         poll_timer: { interval_after(poll_interval, poll_interval) },
     })
@@ -443,9 +473,10 @@ mod tests {
 
         let derp_config = DerpKeepaliveConfig {
             tcp_keepalive: 1,
-            client_tcp_keepalive_idle: Duration::from_secs(1),
+            client_tcp_keepalive_idle: Some(Duration::from_secs(1)),
             derp_keepalive: 2,
             poll_keepalive: true,
+            ping_interval: None,
         };
         assert_eq!(
             "Not found".as_bytes(),
@@ -487,9 +518,10 @@ mod tests {
 
         let derp_config = DerpKeepaliveConfig {
             tcp_keepalive: 1,
-            client_tcp_keepalive_idle: Duration::from_secs(1),
+            client_tcp_keepalive_idle: Some(Duration::from_secs(1)),
             derp_keepalive: 2,
             poll_keepalive: true,
+            ping_interval: None,
         };
         assert_eq!(
             RESPONSE_BODY.as_bytes(),

@@ -21,15 +21,20 @@ use std::{
 };
 use telio_crypto::{PublicKey, SecretKey, KEY_SIZE};
 use telio_model::config::RelayConnectionChangeReason;
-use telio_utils::{telio_log_debug, telio_log_trace};
+use telio_utils::{telio_log_debug, telio_log_trace, Instant};
 use thiserror::Error as TError;
 use tracing::{enabled, Level};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     select,
-    sync::mpsc::{error::SendError, Receiver, Sender},
+    sync::{
+        mpsc::{error::SendError, Receiver, Sender},
+        watch,
+    },
 };
+
+use super::ping::OwnFrame;
 
 #[cfg(test)]
 use telio_utils::test::StepRng;
@@ -189,10 +194,13 @@ pub async fn start_read<R: AsyncRead + Unpin>(
     mut reader: R,
     sender_relayed: Sender<(PublicKey, Vec<u8>)>,
     sender_direct: Sender<Vec<u8>>,
+    own_frames: Sender<OwnFrame>,
+    last_received: watch::Sender<Instant>,
     addr: PairAddr,
 ) -> Result<(), Error> {
     loop {
         let (frame_type, mut data) = read_frame(&mut reader).await?;
+        last_received.send_replace(Instant::now());
         match frame_type {
             // RemoteNode -> Derp -> LocalNode
             FrameType::RecvPacket => {
@@ -222,6 +230,10 @@ pub async fn start_read<R: AsyncRead + Unpin>(
                 );
                 sender_direct.send(data).await?
             }
+            // Dropped when others are waiting already, as one answer is enough
+            FrameType::Ping => {
+                let _ = own_frames.try_send((FrameType::Pong, data));
+            }
             _ => telio_log_debug!("Unhandled packet: {:?}: {:?}", frame_type, data),
         }
     }
@@ -233,6 +245,7 @@ pub async fn start_write<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut receiver_relayed: Receiver<(PublicKey, Vec<u8>)>,
     mut receiver_direct: Receiver<Vec<u8>>,
+    mut own_frames: Receiver<OwnFrame>,
     addr: PairAddr,
 ) -> Result<(), Error> {
     loop {
@@ -268,6 +281,10 @@ pub async fn start_write<W: AsyncWrite + Unpin>(
                 } else {
                     break;
                 }
+            }
+            // Pings, and answers to those of the server
+            Some((frame_type, data)) = own_frames.recv() => {
+                write_frame(&mut writer, frame_type, data).await?;
             }
         }
     }
@@ -591,5 +608,48 @@ mod tests {
                 assert_eq!(KEY_MSG_SIZE, writer.len());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_pings_of_the_server_are_answered() {
+        use tokio::{io::duplex, sync::mpsc::channel};
+
+        let (client, mut server) = duplex(1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (relayed_tx, _relayed_rx) = channel(1);
+        let (direct_tx, _direct_rx) = channel(1);
+        let (_write_relayed_tx, write_relayed) = channel(1);
+        let (_write_direct_tx, write_direct) = channel(1);
+        let (own_tx, own_rx) = channel(1);
+        let (received, mut last_received) = watch::channel(Instant::now());
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let addr = PairAddr {
+            local: address,
+            remote: address,
+        };
+        tokio::spawn(start_read(
+            reader, relayed_tx, direct_tx, own_tx, received, addr,
+        ));
+        tokio::spawn(start_write(
+            writer,
+            write_relayed,
+            write_direct,
+            own_rx,
+            addr,
+        ));
+
+        write_frame(&mut server, FrameType::Ping, b"12345678".to_vec())
+            .await
+            .unwrap();
+        let (frame_type, data) = read_frame(&mut server).await.unwrap();
+        assert_eq!(frame_type, FrameType::Pong);
+        assert_eq!(data, b"12345678");
+
+        // Anything else shows that the server is there, but isn't answered
+        last_received.borrow_and_update();
+        write_frame(&mut server, FrameType::KeepAlive, vec![])
+            .await
+            .unwrap();
+        last_received.changed().await.unwrap();
     }
 }
