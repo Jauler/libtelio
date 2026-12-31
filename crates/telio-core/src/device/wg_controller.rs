@@ -521,6 +521,22 @@ async fn consolidate_wg_peers<
             if is_requested_peer_proxying && (!is_actual_peer_proxying || on_demand.is_some()) {
                 sk.remove_node(key).await?;
             }
+
+            // WireGuard at the other end follows us once it gets a packet through the relay.
+            // Without one it goes on sending directly, and that pulls us back. By now the new
+            // endpoint is set, so this goes through the relay. If it gets lost and we are pulled
+            // back, moving the peer again sends the next one.
+            // A peer without an endpoint wasn't direct, it's just new.
+            if is_requested_peer_proxying
+                && !is_actual_peer_proxying
+                && actual_peer.endpoint.is_some()
+            {
+                let target = build_ping_endpoint(&requested_peer.peer.ip_addresses, features.ipv6);
+                telio_log_debug!("Pinging {key:?} through the relay, so that it follows");
+                if let Err(e) = sk.ping_once(*key, target).await {
+                    telio_log_warn!("Cannot ping {key:?} after moving it to the relay: {e}");
+                }
+            }
         }
 
         let event = AnalyticsEvent {
@@ -2442,6 +2458,14 @@ mod tests {
             }
         }
 
+        fn then_keeper_pings_once(&mut self, pk: PublicKey, ip: Ipv4Addr) {
+            self.session_keeper
+                .expect_ping_once()
+                .once()
+                .with(eq(pk), eq((Some(ip), None)))
+                .return_once(|_, _| Ok(()));
+        }
+
         fn then_notify_successfull_wg_connection_upgrade(&mut self, input: Vec<PublicKey>) {
             for i in input {
                 self.cross_ping_check
@@ -3262,6 +3286,7 @@ mod tests {
             .once()
             .with(eq(pub_key))
             .returning(|_| Ok(()));
+        f.then_keeper_pings_once(pub_key, Ipv4Addr::new(1, 2, 3, 4));
 
         f.consolidate_peers().await;
     }
@@ -3356,7 +3381,78 @@ mod tests {
             .once()
             .with(eq(pub_key))
             .returning(|_| Ok(()));
+        f.then_keeper_pings_once(pub_key, Ipv4Addr::new(1, 2, 3, 4));
 
+        f.consolidate_peers().await;
+    }
+
+    /// Before that, the ping would take the direct path, and nobody would follow
+    #[tokio::test]
+    async fn ping_to_a_moved_peer_waits_for_the_new_endpoint() {
+        // Also when it fails: the periodic check goes on, and other peers get their updates
+        for is_sent in [true, false] {
+            let (mut f, pub_key, _) = on_demand_fixture(ON_DEMAND_DIRECT_EP);
+            f.when_on_demand(pub_key, 1_000_000, 69);
+            f.when_cross_check_validated_endpoints(vec![]);
+            f.when_upgrade_requests(vec![]);
+
+            let mut order = mockall::Sequence::new();
+            f.wireguard_interface
+                .expect_add_peer()
+                .once()
+                .withf(|peer| peer.endpoint == Some(ON_DEMAND_PROXY_EP))
+                .in_sequence(&mut order)
+                .returning(|_| Ok(()));
+            f.session_keeper
+                .expect_ping_once()
+                .once()
+                .in_sequence(&mut order)
+                .return_once(move |_, _| {
+                    is_sent
+                        .then_some(())
+                        .ok_or_else(|| std::io::Error::other("no socket").into())
+                });
+            f.session_keeper.expect_remove_node().returning(|_| Ok(()));
+
+            f.consolidate_peers().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_which_never_had_an_endpoint_is_not_pinged() {
+        let mut f = Fixture::new();
+        let pub_key = SecretKey::gen().public();
+        let ip = IpAddr::from([1, 2, 3, 4]);
+        f.when_requested_meshnet_config(vec![(pub_key, vec![ip])]);
+        f.when_proxy_mapping(vec![(pub_key, ON_DEMAND_PROXY_PORT)]);
+        let peer = Peer {
+            public_key: pub_key,
+            allowed_ips: vec![ip.into()],
+            ip_addresses: vec![ip],
+            ..Default::default()
+        };
+        f.wireguard_interface
+            .expect_get_interface()
+            .returning(move || {
+                Ok(Interface {
+                    peers: BTreeMap::from([(pub_key, peer.clone())]),
+                    ..Default::default()
+                })
+            });
+        f.when_time_since_last_rx(vec![]);
+        f.upgrade_sync
+            .expect_get_accepted_session()
+            .returning(|_| None);
+        f.when_cross_check_validated_endpoints(vec![]);
+        f.when_upgrade_requests(vec![]);
+        f.wireguard_interface
+            .expect_add_peer()
+            .once()
+            .withf(|peer| peer.endpoint == Some(ON_DEMAND_PROXY_EP))
+            .returning(|_| Ok(()));
+        f.session_keeper.expect_remove_node().returning(|_| Ok(()));
+
+        // The mock panics on a ping
         f.consolidate_peers().await;
     }
 
@@ -3401,7 +3497,7 @@ mod tests {
             f.when_on_demand(pub_key, bytes, 0);
             when_on_demand_endpoint_is_validated(&mut f, pub_key);
             f.when_upgrade_requests(vec![]);
-            // The mock panics if STUN gets unpaused
+            // The mock panics if STUN gets unpaused, or on a ping
             f.session_keeper
                 .expect_remove_node()
                 .with(eq(pub_key))
@@ -3579,6 +3675,7 @@ mod tests {
                 .once()
                 .with(eq(pub_key))
                 .returning(|_| Ok(()));
+            f.then_keeper_pings_once(pub_key, Ipv4Addr::new(1, 2, 3, 4));
 
             f.consolidate_peers().await;
         }

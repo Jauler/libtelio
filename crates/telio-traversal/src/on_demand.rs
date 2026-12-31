@@ -111,11 +111,18 @@ impl OnDemandDirect {
                 .rx_bytes
                 .unwrap_or_default()
                 .saturating_add(peer.tx_bytes.unwrap_or_default());
-            meters
-                .peers
-                .entry(*pk)
-                .or_insert_with(|| Meter::new(total))
-                .sample(total, self.idle_bytes, now, gap);
+            let meter = meters.peers.entry(*pk).or_insert_with(|| Meter::new(total));
+            let (previous, busy_at) = (meter.total, meter.busy_at);
+            meter.sample(total, self.idle_bytes, now, gap);
+            // This is what keeps a path direct, so tell which traffic it was
+            let quiet = busy_at.map(|at| now.duration_since(at));
+            if meter.busy_at == Some(now) && quiet.is_none_or(|q| q > SPEED_WINDOW) {
+                telio_log_debug!(
+                    "Peer {pk:?} is busy again after {quiet:?}: {} bytes in {SPEED_WINDOW:?}, \
+                    total {previous} -> {total} in {gap:?}",
+                    meter.window_bytes()
+                );
+            }
         }
     }
 

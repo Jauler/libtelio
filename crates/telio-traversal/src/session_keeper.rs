@@ -46,6 +46,8 @@ pub trait SessionKeeperTrait {
         interval: Duration,
     ) -> Result<()>;
     async fn remove_node(&self, key: &PublicKey) -> Result<()>;
+    /// Send a single ping now. It isn't repeated when it gets lost.
+    async fn ping_once(&self, public_key: PublicKey, target: dual_target::Target) -> Result<()>;
     /// Reset all keepalive timers so they fire immediately on the next poll.
     /// Call this after a network change to ensure peers receive a fresh
     /// keepalive ping without waiting for the next scheduled interval
@@ -102,13 +104,7 @@ impl SessionKeeperTrait for SessionKeeper {
                 interval,
                 Arc::new(move |c| {
                     Box::pin(async move {
-                        if let Err(e) = c.pinger.send_ping(&dual_target).await {
-                            telio_log_warn!(
-                                "Failed to ping, peer with key: {:?}, error: {:?}",
-                                public_key,
-                                e
-                            );
-                        }
+                        c.ping(&public_key, &dual_target).await;
                         Ok(())
                     })
                 }),
@@ -133,6 +129,17 @@ impl SessionKeeperTrait for SessionKeeper {
         Ok(())
     }
 
+    async fn ping_once(&self, public_key: PublicKey, target: dual_target::Target) -> Result<()> {
+        let dual_target = DualTarget::new(target).map_err(Error::DualTargetError)?;
+
+        task_exec!(&self.task, async move |s| {
+            s.ping(&public_key, &dual_target).await;
+            Ok(())
+        })
+        .await
+        .map_err(Error::Task)
+    }
+
     async fn reset_keepalives(&self) -> Result<()> {
         task_exec!(&self.task, async move |s| {
             s.actions.reset_all_actions();
@@ -146,6 +153,19 @@ impl SessionKeeperTrait for SessionKeeper {
 struct State {
     pinger: Pinger,
     actions: RepeatedActions<PublicKey, Self, Result<()>>,
+}
+
+impl State {
+    /// Doesn't wait for the answer
+    async fn ping(&self, public_key: &PublicKey, target: &DualTarget) {
+        if let Err(e) = self.pinger.send_ping(target).await {
+            telio_log_warn!(
+                "Failed to ping, peer with key: {:?}, error: {:?}",
+                public_key,
+                e
+            );
+        }
+    }
 }
 
 #[async_trait]
