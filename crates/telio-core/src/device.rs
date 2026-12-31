@@ -94,7 +94,7 @@ use telio_utils::{
 use telio_model::{
     config::{Config, Peer, PeerBase, Server as DerpServer},
     constants::{VPN_EXTERNAL_IPV4, VPN_INTERNAL_IPV4},
-    event::{Event, Set},
+    event::{Error as ErrorEvent, ErrorCode, ErrorLevel, Event, Set},
     features::{FeaturePersistentKeepalive, Features, PathType},
     mesh::{ExitNode, LinkState, Node, NodeState},
     tp_lite_stats::{DnsRedirect, TpLiteStatsCallback, TpLiteStatsOptions},
@@ -239,6 +239,7 @@ pub struct Device {
     rt: Option<Task<Runtime>>,
     protect: Option<Arc<dyn Protector>>,
     features: Features,
+    failure: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 #[derive(Default)]
@@ -580,6 +581,9 @@ impl Device {
             .call_once(telio_sockets::protector::platform::setup_network_path_monitor);
 
         let thread_tracker = Arc::new(parking_lot::Mutex::new(ThreadTracker::default()));
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(256);
+        let failure = Arc::new(parking_lot::Mutex::new(None));
+        let failure_hook = task_failure_hook(event_tx.clone(), failure.clone());
 
         let art = Builder::new_multi_thread()
             .worker_threads(num_cpus::get())
@@ -587,7 +591,10 @@ impl Device {
             .enable_time()
             .on_thread_start({
                 let thread_tracker = thread_tracker.clone();
-                move || thread_tracker.lock().on_thread_start()
+                move || {
+                    telio_task::set_failure_hook(failure_hook.clone());
+                    thread_tracker.lock().on_thread_start()
+                }
             })
             .on_thread_stop({
                 let thread_tracker = thread_tracker.clone();
@@ -604,8 +611,6 @@ impl Device {
             .build()?;
 
         thread_tracker.start();
-
-        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(256);
 
         let handle = std::thread::Builder::new()
             .name("libtelio-events".to_owned())
@@ -629,11 +634,18 @@ impl Device {
             event: event_tx,
             rt: None,
             protect,
+            failure,
         })
     }
 
     pub fn is_running(&self) -> bool {
         self.rt.is_some()
+    }
+
+    /// Why the device can't work any more and has to be started again, if that's so. A critical
+    /// event says the same, but events can get lost when there are many.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.lock().clone()
     }
 
     pub fn external_nodes(&self) -> Result<Vec<Node>> {
@@ -654,6 +666,7 @@ impl Device {
         if self.is_running() {
             return Err(Error::AlreadyStarted);
         }
+        *self.failure.lock() = None;
 
         self.rt = Some(self.async_runtime()?.block_on(async {
             let t = Task::start(
@@ -679,6 +692,20 @@ impl Device {
                 self.flush_events();
             }
         }
+    }
+
+    /// Ends the task of the relay with an error, to test what follows. Only in debug builds.
+    #[cfg(debug_assertions)]
+    pub fn fail_relay(&self) -> Result {
+        self.async_runtime()?.block_on(async {
+            Ok(task_exec!(self.rt()?, async move |rt| {
+                if let Some(entities) = rt.entities.meshnet.left() {
+                    entities.derp.fail().await;
+                }
+                Ok(())
+            })
+            .await?)
+        })
     }
 
     fn flush_events(&self) {
@@ -1025,6 +1052,24 @@ impl Device {
             .await?
         })
     }
+}
+
+/// Nothing starts a task again, so the device can't recover from the end of one by itself
+fn task_failure_hook(
+    event: Tx<Box<Event>>,
+    failure: Arc<parking_lot::Mutex<Option<String>>>,
+) -> telio_task::FailureHook {
+    Arc::new(move |msg| {
+        failure.lock().get_or_insert_with(|| msg.clone());
+        let error = Event::builder::<ErrorEvent>()
+            .set(ErrorLevel::Critical)
+            .set(ErrorCode::Unknown)
+            .set(msg)
+            .build();
+        if let Some(error) = error {
+            let _ = event.send(Box::new(error));
+        }
+    })
 }
 
 impl Drop for Device {

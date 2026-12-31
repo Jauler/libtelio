@@ -418,6 +418,12 @@ impl DerpRelay {
         .await;
     }
 
+    /// Ends the task with an error, to test what follows. Only in debug builds.
+    #[cfg(debug_assertions)]
+    pub async fn fail(&self) {
+        let _: Result<(), _> = task_exec!(&self.task, async move |_s| Err(())).await;
+    }
+
     /// Stop relay
     pub async fn stop(self) {
         let _ = self.task.stop().await;

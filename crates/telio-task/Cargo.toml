@@ -19,3 +19,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 telio-utils.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

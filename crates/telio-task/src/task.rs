@@ -1,16 +1,17 @@
-use std::{any::Any, sync::Arc};
+use std::{any::Any, cell::RefCell, fmt::Debug, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures::{
     future::{pending, ready, BoxFuture},
-    Future, FutureExt,
+    pin_mut, Future, FutureExt,
 };
 use tokio::{
     sync::{oneshot, Notify},
     task::JoinHandle,
+    time::sleep,
 };
 
-use telio_utils::{telio_log_debug, telio_log_warn};
+use telio_utils::{telio_log_debug, telio_log_error, telio_log_warn};
 
 use crate::io::{
     chan::{Rx, Tx},
@@ -24,7 +25,7 @@ pub trait Runtime: Sized {
     const NAME: &'static str;
 
     /// Error that may occur in [Task]
-    type Err: Send + 'static;
+    type Err: Debug + Send + 'static;
 
     /// Wait on state events. Called from an infinite loop
     ///
@@ -80,6 +81,30 @@ pub trait RuntimeExt: Runtime {
 }
 
 impl<T> RuntimeExt for T where T: Runtime {}
+
+/// Parts that need each other are stopped one after the other, so the last ones may fail shortly
+/// before it's their turn. Only a task that nobody stops within this time counts as failed.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// Gets a description of the error with which a [Task] ended by itself
+pub type FailureHook = Arc<dyn Fn(String) + Send + Sync>;
+
+thread_local! {
+    static FAILURE_HOOK: RefCell<Option<FailureHook>> = const { RefCell::new(None) };
+}
+
+/// Sets what is called when a [Task] ends with an error on this thread and nobody stops it.
+/// Meant for all threads of a runtime, so that each runtime can have its own.
+pub fn set_failure_hook(hook: FailureHook) {
+    FAILURE_HOOK.with(|current| current.replace(Some(hook)));
+}
+
+fn report_failure(failure: String) {
+    telio_log_error!("{failure}");
+    if let Some(hook) = FAILURE_HOOK.with(|hook| hook.borrow().clone()) {
+        hook(failure);
+    }
+}
 
 /// A general runtime for components
 ///
@@ -154,12 +179,25 @@ where
 
         let stopped = stop.clone();
         let join = Some(tokio::spawn(async move {
+            let stopped = stopped.notified();
+            pin_mut!(stopped);
             tokio::select! {
                 res = Self::run_loop(&mut state, execute_rx) => {
+                    let failure = res
+                        .as_ref()
+                        .err()
+                        .map(|e| format!("Task {} ended with an error: {e:?}", S::NAME));
+                    if let Some(failure) = failure {
+                        telio_log_warn!("{failure}, waiting whether it gets stopped");
+                        tokio::select! {
+                            _ = &mut stopped => {},
+                            _ = sleep(STOP_GRACE) => report_failure(failure),
+                        }
+                    }
                     state.stop().await;
                     res
                 },
-                _ = stopped.notified() => {
+                _ = &mut stopped => {
                     state.stop().await;
                     Ok(())
                 },
@@ -503,6 +541,56 @@ mod tests {
         assert!(rc.tx.send("end").await.is_err());
 
         assert_eq!(Err(()), test.stop().await.resume_unwind());
+    }
+
+    /// Failures on this thread, which has to run the tasks as well
+    fn failures() -> Arc<std::sync::Mutex<Vec<String>>> {
+        let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = failures.clone();
+        set_failure_hook(Arc::new(move |failure| seen.lock().unwrap().push(failure)));
+        failures
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failures_are_reported() {
+        let failures = failures();
+        for in_exec in [true, false] {
+            let (lc, rc) = Chan::pipe();
+            let (stop, stopped) = oneshot::channel();
+            let test = Test::new(Io { msg: lc, stop });
+            test.test_configure(Some(())).await;
+            if in_exec {
+                test.test_fail().await;
+            } else {
+                rc.tx.send("fail").await.expect("failed to send");
+            }
+            assert_eq!(Ok("stopped"), stopped.await);
+            let failures = std::mem::take(&mut *failures.lock().unwrap());
+            assert_eq!(failures, ["Task Test ended with an error: ()"]);
+            assert!(test.stop().await.is_err());
+        }
+        assert!(failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_failure_right_before_being_stopped_is_not_reported() {
+        let failures = failures();
+        for drop_it in [true, false] {
+            let (lc, _rc) = Chan::pipe();
+            let (stop, stopped) = oneshot::channel();
+            let test = Test::new(Io { msg: lc, stop });
+            test.test_configure(Some(())).await;
+            test.test_fail().await;
+            sleep(STOP_GRACE / 2).await;
+            if drop_it {
+                drop(test);
+            } else {
+                assert!(test.stop().await.is_err());
+            }
+            assert_eq!(Ok("stopped"), stopped.await);
+            sleep(STOP_GRACE * 2).await;
+        }
+        assert!(failures.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
