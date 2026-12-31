@@ -102,6 +102,8 @@ impl OnDemandDirect {
     /// Update the traffic of all peers from the counters reported by WireGuard
     pub fn sample(&self, peers: &BTreeMap<PublicKey, Peer>, now: Instant) {
         let mut meters = self.meters.lock();
+        let gap = meters.sampled_at.map(|at| now.duration_since(at));
+        let gap = gap.unwrap_or_default();
         meters.sampled_at = Some(now);
         meters.peers.retain(|pk, _| peers.contains_key(pk));
         for (pk, peer) in peers {
@@ -113,7 +115,7 @@ impl OnDemandDirect {
                 .peers
                 .entry(*pk)
                 .or_insert_with(|| Meter::new(total))
-                .sample(total, self.idle_bytes, now);
+                .sample(total, self.idle_bytes, now, gap);
         }
     }
 
@@ -155,9 +157,11 @@ impl Meter {
         }
     }
 
-    fn sample(&mut self, total: u64, idle_bytes: u64, now: Instant) {
+    /// `gap` is the time since the previous sample
+    fn sample(&mut self, total: u64, idle_bytes: u64, now: Instant, gap: Duration) {
         // Counters start over when a peer is added again
         let bytes = total.checked_sub(self.total).unwrap_or(total);
+        let bytes = recent_share(bytes, gap);
         self.total = total;
 
         if bytes > 0 {
@@ -186,6 +190,17 @@ impl Meter {
             .iter()
             .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
     }
+}
+
+/// How much of what was transferred during `gap` belongs to the last `SPEED_WINDOW`. Nobody reads
+/// the counters while a device sleeps, and the keepalives and pings of all that time would look
+/// like traffic. When they arrived isn't known, so this takes them as spread evenly.
+fn recent_share(bytes: u64, gap: Duration) -> u64 {
+    if gap <= SPEED_WINDOW {
+        return bytes;
+    }
+    let share = u128::from(bytes) * SPEED_WINDOW.as_millis() / gap.as_millis();
+    share.try_into().unwrap_or(bytes)
 }
 
 /// `UpgradeGate` which keeps the traffic up to date between consolidations
@@ -363,6 +378,33 @@ mod tests {
         }
         assert!(!f.wanted(false));
         assert!(!f.wanted(true));
+    }
+
+    /// A device that sleeps doesn't read the counters, as seen on a phone
+    #[test]
+    fn overhead_of_a_long_gap_is_not_traffic() {
+        let mut f = Fixture::new(120, 100, 300);
+        f.run(1, 10_000);
+        f.run(250, 0);
+        // A ping from each side, a handshake and keepalives
+        f.now += Duration::from_secs(21);
+        f.total += 2 * (116 + 128) + 148 + 92 + 3 * 32;
+        f.sample();
+        assert!(!f.wanted(false));
+        f.run(4, 0);
+        f.run(1, 116 + 128);
+        f.run(50, 0);
+        assert!(!f.wanted(true));
+    }
+
+    #[test]
+    fn a_transfer_during_a_long_gap_counts() {
+        let mut f = Fixture::new(120, 100, 300);
+        f.now += Duration::from_secs(60);
+        f.total += 1_000_000;
+        f.sample();
+        assert!(f.wanted(false));
+        assert!(f.wanted(true));
     }
 
     #[test]
